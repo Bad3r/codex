@@ -1197,7 +1197,7 @@ impl AppServerSession {
     #[cfg(test)]
     pub(crate) async fn start_thread(&mut self, config: &Config) -> Result<AppServerStartedThread> {
         self.start_thread_with_session_start_source(
-            &LocalSettings::from(config),
+            &crate::test_support::client_settings(config),
             config,
             /*session_start_source*/ None,
             /*remote_cwd_override*/ None,
@@ -1742,11 +1742,10 @@ impl AppServerSession {
         let Some(model) = config.model.as_deref().or(self.default_model.as_deref()) else {
             return config.clone();
         };
-        let local_settings = LocalSettings::from(config);
         let mut session_config = config.clone();
         match service_tier_resolution::service_tier_update_for_core(
             config,
-            &local_settings.notices,
+            &config.notices,
             model,
             &self.available_models,
         ) {
@@ -2737,9 +2736,8 @@ fn remove_permission_config_overrides(config: &mut Option<HashMap<String, serde_
 }
 
 fn service_tier_override_from_config(config: &Config) -> Option<Option<String>> {
-    let local_settings = LocalSettings::from(config);
     config.service_tier.clone().map(Some).or_else(|| {
-        (local_settings.notices.fast_default_opt_out == Some(true))
+        (config.notices.fast_default_opt_out == Some(true))
             .then(|| Some(SERVICE_TIER_DEFAULT_REQUEST_VALUE.to_string()))
     })
 }
@@ -4013,7 +4011,7 @@ mod tests {
         let mut launch_choices = StartupLaunchChoices::default();
         launch_choices.model = Some("local-model".to_string());
         launch_choices.effort = Some(serde_json::json!("high"));
-        let local_settings = LocalSettings::from(&config);
+        let local_settings = crate::test_support::client_settings(&config);
 
         let (start, sent_params) = tokio::join!(
             start_thread_with_request_handle(
@@ -4965,7 +4963,7 @@ mod tests {
 
         let resumed = app_server
             .resume_thread(
-                &LocalSettings::from(&config),
+                &crate::test_support::client_settings(&config),
                 config,
                 thread_id,
                 ResumeModelSettings::RestoreFromThread,
@@ -4993,10 +4991,11 @@ mod tests {
             )
             .expect("create source rollout"),
         )?;
+        let local_settings = crate::test_support::client_settings(&config);
         let mut app_server = crate::start_embedded_app_server_for_picker(&config).await?;
         app_server
             .resume_thread(
-                &LocalSettings::from(&config),
+                &local_settings,
                 config.clone(),
                 source_thread_id,
                 ResumeModelSettings::RestoreFromThread,
@@ -5009,15 +5008,11 @@ mod tests {
         let mut ephemeral_config = config;
         ephemeral_config.ephemeral = true;
         let normal_ephemeral_fork = app_server
-            .fork_thread(
-                &LocalSettings::from(&ephemeral_config),
-                ephemeral_config.clone(),
-                source_thread_id,
-            )
+            .fork_thread(&local_settings, ephemeral_config.clone(), source_thread_id)
             .await?;
         let side_fork = app_server
             .fork_side_thread(
-                &LocalSettings::from(&ephemeral_config),
+                &local_settings,
                 ephemeral_config,
                 /*workspace_roots*/ None,
                 source_thread_id,
@@ -5058,7 +5053,7 @@ mod tests {
 
         let fork = app_server
             .fork_thread(
-                &LocalSettings::from(&ephemeral_config),
+                &crate::test_support::client_settings(&ephemeral_config),
                 ephemeral_config,
                 source_thread_id,
             )
@@ -5073,9 +5068,9 @@ mod tests {
     #[tokio::test]
     async fn side_fork_uses_one_request_for_long_paginated_history() -> Result<()> {
         let codex_home = tempfile::tempdir().expect("tempdir");
-        let mut config = build_config(&codex_home).await;
-        config.terminal_resize_reflow.max_rows =
-            crate::legacy_core::config::TerminalResizeReflowMaxRows::Limit(100);
+        let config = build_config(&codex_home).await;
+        let mut local_settings = crate::test_support::client_settings(&config);
+        local_settings.tui.terminal_resize_reflow_max_rows = Some(100);
         let filename_ts = "2025-01-05T12-00-00";
         let source_id = create_fake_paginated_rollout(
             codex_home.path(),
@@ -5131,7 +5126,7 @@ mod tests {
         let mut app_server = crate::start_embedded_app_server_for_picker(&config).await?;
         let resumed = app_server
             .resume_thread(
-                &LocalSettings::from(&config),
+                &local_settings,
                 config.clone(),
                 source_thread_id,
                 ResumeModelSettings::RestoreFromThread,
@@ -5146,7 +5141,7 @@ mod tests {
         let next_request_id = app_server.next_request_id;
         let side = app_server
             .fork_side_thread(
-                &LocalSettings::from(&side_config),
+                &local_settings,
                 side_config,
                 /*workspace_roots*/ None,
                 source_thread_id,
@@ -5217,7 +5212,11 @@ mod tests {
         );
 
         let error = app_server
-            .fork_thread(&LocalSettings::from(&config), config, ThreadId::new())
+            .fork_thread(
+                &crate::test_support::client_settings(&config),
+                config,
+                ThreadId::new(),
+            )
             .await
             .expect_err("cloud fork should be unavailable");
 
@@ -5244,14 +5243,15 @@ mod tests {
             )
             .expect("create rollout"),
         )?;
+        let local_settings = crate::test_support::client_settings(&config);
         let mut app_server = crate::start_embedded_app_server_for_picker(&config).await?;
 
         let regular = app_server
-            .fork_thread(&LocalSettings::from(&config), config.clone(), thread_id)
+            .fork_thread(&local_settings, config.clone(), thread_id)
             .await?;
         let side = app_server
             .fork_side_thread(
-                &LocalSettings::from(&config),
+                &local_settings,
                 config,
                 /*workspace_roots*/ None,
                 thread_id,
@@ -5473,7 +5473,7 @@ mod tests {
 
         let started = started_thread_from_resume_response(
             response.clone(),
-            &LocalSettings::from(&config),
+            &crate::test_support::client_settings(&config),
             /*cwd_convention*/ None,
         )
         .await
@@ -5541,7 +5541,7 @@ mod tests {
         };
         let started = started_thread_from_resume_response(
             response.clone(),
-            &LocalSettings::from(&embedded_config),
+            &crate::test_support::client_settings(&embedded_config),
             /*cwd_convention*/ None,
         )
         .await
@@ -5556,7 +5556,7 @@ mod tests {
         empty_roots_response.cwd = LegacyAppPathString::from_string(server_cwd);
         let started = started_thread_from_resume_response(
             empty_roots_response,
-            &LocalSettings::from(&config),
+            &crate::test_support::client_settings(&config),
             Some(PathConvention::Posix),
         )
         .await
@@ -5607,7 +5607,7 @@ mod tests {
                 command.response.send(Ok(Ok(reply))).unwrap();
             }
         });
-        let mut settings = LocalSettings::from(&config);
+        let mut settings = crate::test_support::client_settings(&config);
         settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
         settings.tui.terminal_resize_reflow_max_rows = Some(1);
         server
@@ -5723,7 +5723,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             /*reasoning_effort*/ None,
-            &LocalSettings::from(&config),
+            &crate::test_support::client_settings(&config),
         )
         .await
         .expect("session should map");
@@ -5761,7 +5761,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             /*reasoning_effort*/ None,
-            &LocalSettings::from(&config),
+            &crate::test_support::client_settings(&config),
         )
         .await
         .expect("session should map");

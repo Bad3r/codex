@@ -7,7 +7,6 @@ use crate::app::tests::session_lifecycle_requests::start_recording_realtime_spee
 use crate::app::tests::session_lifecycle_requests::start_recording_remote_app_server;
 use crate::chatwidget::commit_realtime_history_events;
 use crate::chatwidget::tests::make_chatwidget_manual_with_sender;
-use crate::local_settings::LocalSettings;
 use app_test_support::ChatGptAuthFixture;
 use app_test_support::write_chatgpt_auth;
 use codex_app_server_protocol::ItemCompletedNotification;
@@ -2127,7 +2126,10 @@ async fn audio_devices_are_persisted_and_input_changes_clear_channels() -> Resul
         microphone_channel: None,
     };
     assert_eq!(app.local_settings.audio.as_ref().unwrap(), &expected);
-    assert_eq!(LocalSettings::from(&app.config).audio, Ok(expected));
+    assert_eq!(
+        crate::test_support::client_settings(&app.config).audio,
+        Ok(expected)
+    );
     app.persist_realtime_device(AudioDeviceKind::Input, /*name*/ None)
         .await;
     app.persist_realtime_input_channel(Some(
@@ -2190,12 +2192,12 @@ async fn microphone_channel_is_machine_local_across_project_and_remote_transitio
     .await;
     app.cli_kv_overrides.clear();
     assert_eq!(
-        LocalSettings::from(&app.config).audio,
+        crate::test_support::client_settings(&app.config).audio,
         app.local_settings.audio
     );
     for cwd in [project.path(), remote.path()] {
         let config = app.rebuild_config_for_cwd(cwd.to_path_buf()).await?;
-        let reloaded = app.local_settings.reloaded(&config);
+        let reloaded = app.local_settings.reloaded(&config.config_layer_stack)?;
         assert_eq!(reloaded.audio, app.chat_widget.local_settings.audio);
         assert_eq!(
             reloaded.audio.as_ref().unwrap().microphone_channel,
@@ -2212,7 +2214,7 @@ async fn microphone_channel_is_machine_local_across_project_and_remote_transitio
     let config = app
         .rebuild_config_for_cwd(project.path().to_path_buf())
         .await?;
-    app.chat_widget.local_settings = app.local_settings.reloaded(&config);
+    app.chat_widget.local_settings = app.local_settings.reloaded(&config.config_layer_stack)?;
     assert!(app.chat_widget.local_settings.audio.is_err());
     app.chat_widget.open_realtime_sound_devices();
     assert!(!app.chat_widget.has_active_view());

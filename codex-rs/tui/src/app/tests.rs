@@ -139,6 +139,7 @@ use crate::app_event::HistoryBatchEntryResponse;
 use crate::app_server_session::user_message_submission::ActiveTurnSteerRace;
 use crate::app_server_session::user_message_submission::active_turn_not_steerable_turn_error;
 use crate::app_server_session::user_message_submission::active_turn_steer_race;
+use crate::clipboard_copy::worker::PasteSource;
 use crate::test_support::boxed_future;
 use codex_app_server_protocol::ThreadItem;
 
@@ -3896,7 +3897,10 @@ async fn reopen_saved_side_chat(during: DuringOpen) -> Result<()> {
         .unwrap_or_else(|| panic!("expected the archive confirmation in {frame}"));
     insta::assert_snapshot!(prompt, @"This will remove it from Side chats. Archive “New name”?");
     let enter = TuiEvent::Key(KeyCode::Enter.into());
-    boxed_future!(app.handle_tui_event(&mut tui, &mut server, enter)).await?;
+    boxed_future!(app.handle_tui_event(&mut tui, &mut server, enter.clone())).await?;
+    let mut release = KeyEvent::from(KeyCode::Enter);
+    release.kind = KeyEventKind::Release;
+    boxed_future!(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(release))).await?;
     assert_eq!(app.current_displayed_thread_id(), Some(child));
     let rollout = server
         .thread_read(child, /*include_turns*/ false)
@@ -3910,9 +3914,19 @@ async fn reopen_saved_side_chat(during: DuringOpen) -> Result<()> {
         .join(rollout.file_name().unwrap());
     std::fs::create_dir_all(&destination)?;
     for blocked in [true, false] {
-        boxed_future!(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(archive))).await?;
-        side_frame(&mut app, &mut tui, size)?;
-        for key in [KeyCode::Right.into(), KeyCode::Enter.into()] {
+        app.chat_widget.insert_str("/archive");
+        boxed_future!(app.handle_tui_event(&mut tui, &mut server, enter.clone())).await?;
+        drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+        let frame = side_frame(&mut app, &mut tui, size)?;
+        let warning = frame
+            .lines()
+            .find_map(|line| line.split_once("This will ").map(|(_, rest)| rest))
+            .expect("archive warning");
+        let warning = warning.split("  ").next().unwrap().trim();
+        if blocked {
+            insta::assert_snapshot!(warning, @"remove it from Side chats.");
+        }
+        for key in [KeyCode::Down, KeyCode::F(5), KeyCode::Char('g')].map(Into::into) {
             boxed_future!(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(key))).await?;
         }
         loop {
@@ -5263,7 +5277,7 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
     }
     assert!(parent.view.has_selection_range());
     keys!(KeyEvent::new(KeyCode::Insert, KeyModifiers::CONTROL));
-    assert!(tui.clipboard.is_busy());
+    assert_eq!(tui.clipboard.copied_text(PasteSource::Clipboard), "Co");
     assert_eq!(app.current_displayed_thread_id(), Some(side_thread_id));
 
     // Open a sibling from the chooser, then revisit each retained conversation.
@@ -9145,9 +9159,6 @@ async fn make_test_app() -> Box<App> {
         turn_tips: Default::default(),
         transcript_view: Default::default(),
         conversation_frame: Default::default(),
-        last_rendered_history_tail: None,
-        last_thread_usage_status_cell: None,
-        pending_thread_usage_history_refresh: false,
         overlay: None,
         retained_analytics: None,
         deferred_history_lines: Vec::new(),
@@ -9294,9 +9305,6 @@ pub(super) async fn make_test_app_with_channels() -> (
             turn_tips: Default::default(),
             transcript_view: Default::default(),
             conversation_frame: Default::default(),
-            last_rendered_history_tail: None,
-            last_thread_usage_status_cell: None,
-            pending_thread_usage_history_refresh: false,
             overlay: None,
             retained_analytics: None,
             deferred_history_lines: Vec::new(),
@@ -9949,7 +9957,7 @@ async fn closing_fullscreen_inline_overlay_restores_history_once() -> Result<()>
     let popup_height = screen_size.height - 1;
     tui.draw(popup_height, |_| {})?;
     app.render_chat_widget_frame(&mut tui, screen_size)?;
-    assert!(app.last_rendered_history_tail.is_none());
+    assert!(!app.has_emitted_history_lines);
 
     tui.enter_alt_screen()?;
     tui.draw(screen_size.height, |_| {})?;
@@ -9958,18 +9966,7 @@ async fn closing_fullscreen_inline_overlay_restores_history_once() -> Result<()>
 
     assert!(tui.terminal.viewport_area.height < screen_size.height);
     assert!(tui.terminal.viewport_area.y > 0);
-    let tail = app
-        .last_rendered_history_tail
-        .as_ref()
-        .expect("fullscreen exit rebuilt history");
-    assert_snapshot!(
-        tail.lines
-            .iter()
-            .map(rendered_line_text)
-            .collect::<Vec<_>>()
-            .join("\n"),
-        @"Previous conversation"
-    );
+    assert!(app.has_emitted_history_lines);
 
     let deferred = vec![Line::from("Pending history").into()];
     app.deferred_history_lines = deferred.clone();

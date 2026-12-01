@@ -37,8 +37,11 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::description::web_run_description;
+use crate::routing::LocalBackend;
+use crate::routing::RemoteRefs;
 use crate::schema::LITERATURE_SEARCH_QUERY;
 use crate::tool::WebSearchTool;
+use crate::tool::local_backend_from_env;
 
 #[derive(Clone)]
 struct WebSearchExtension {
@@ -51,6 +54,7 @@ struct WebSearchExtensionConfig {
     http_client_factory: HttpClientFactory,
     provider: ModelProviderInfo,
     settings: SearchSettings,
+    local: Option<LocalBackend>,
 }
 
 impl From<&Config> for WebSearchExtensionConfig {
@@ -62,6 +66,7 @@ impl From<&Config> for WebSearchExtensionConfig {
             http_client_factory: config.http_client_factory(),
             provider: config.model_provider.clone(),
             settings: search_settings(config),
+            local: local_backend_from_env(),
         }
     }
 }
@@ -177,6 +182,8 @@ impl ToolContributor for WebSearchExtension {
             originator: thread_store
                 .get::<ThreadOriginator>()
                 .map(|originator| originator.0.clone()),
+            local: config.local.clone(),
+            remote_refs: thread_store.get_or_init(RemoteRefs::default),
         })]
     }
 }
@@ -292,6 +299,10 @@ pub fn install(registry: &mut ExtensionRegistryBuilder<Config>, auth_manager: Ar
 mod routing_tests;
 
 #[cfg(test)]
+#[path = "local_routing_tests.rs"]
+mod local_routing_tests;
+
+#[cfg(test)]
 mod tests {
     use codex_extension_api::ExtensionData;
     use codex_extension_api::ExtensionRegistryBuilder;
@@ -376,6 +387,7 @@ mod tests {
             http_client_factory: HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
             provider: ModelProviderInfo::create_openai_provider(/*base_url*/ None),
             settings: Default::default(),
+            local: None,
         });
 
         let tool_names = registry

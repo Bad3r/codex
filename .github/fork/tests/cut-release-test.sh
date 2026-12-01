@@ -90,6 +90,9 @@ mkdir -p "$work/up/codex-rs/src" "$work/up/.github/workflows"
 git -C "$work/up" init --quiet
 printf '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "0.0.0"\nedition = "2024"\n\n[workspace.dependencies]\nversion = "9"\n' \
   >"$work/up/codex-rs/Cargo.toml"
+# Past a pipe buffer, like upstream's: a reader that stops at the version
+# would leave git show writing into a closed pipe.
+seq -f 'dependency-%g = "1"' 8000 >>"$work/up/codex-rs/Cargo.toml"
 seq 1 30 >"$work/up/codex-rs/src/a.rs"
 seq 1 30 >"$work/up/codex-rs/src/b.rs"
 echo 'on: push' >"$work/up/.github/workflows/upstream.yml"

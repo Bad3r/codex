@@ -88,7 +88,7 @@ workspace_version() {
   git show "$1:codex-rs/Cargo.toml" | awk '
     /^\[workspace\.package\]/ { inside = 1; next }
     /^\[/ { inside = 0 }
-    inside && /^version[ \t]*=/ { gsub(/[" \t]/, ""); sub(/^version=/, ""); print; exit }
+    inside && !found && /^version[ \t]*=/ { gsub(/[" \t]/, ""); sub(/^version=/, ""); print; found = 1 }
   '
 }
 

@@ -1136,6 +1136,7 @@ impl From<CoreTurnItem> for ThreadItemPayload {
                 query: search.query,
                 action: Some(web_search_action_from_core(search.action)),
                 results: search.results,
+                output: None,
             }),
             CoreTurnItem::ImageView(image) => {
                 Self::image_view(image.id, &image.path, image.environment_id)

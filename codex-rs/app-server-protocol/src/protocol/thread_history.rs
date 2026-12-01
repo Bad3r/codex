@@ -842,16 +842,31 @@ impl ThreadHistoryBuilder {
             query: String::new(),
             action: None,
             results: None,
+            output: None,
         });
         self.upsert_item_in_current_turn(item);
     }
 
     fn handle_web_search_end(&mut self, payload: &WebSearchEndEvent) {
+        // The completed item precedes this event in a live turn, and only it has the response.
+        let output = self.current_turn.as_ref().and_then(|turn| {
+            turn.items
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    ThreadItemPayload::WebSearch(search) if search.id == payload.call_id => {
+                        Some(search.output.clone())
+                    }
+                    _ => None,
+                })
+                .flatten()
+        });
         let item = ThreadItemPayload::WebSearch(WebSearchItem {
             id: payload.call_id.clone(),
             query: payload.query.clone(),
             action: Some(web_search_action_from_core(payload.action.clone())),
             results: payload.results.clone(),
+            output,
         });
         self.upsert_item_in_current_turn(item);
     }

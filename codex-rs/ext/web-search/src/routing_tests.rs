@@ -82,6 +82,15 @@ async fn config_changes_preserve_the_threads_established_routing() {
     let mut changed = config.clone();
     changed.chatgpt_base_url = "https://changed.example/backend-api".into();
     extension.on_config_changed(&session_store, &thread_store, &config, &changed);
+    // A CODEX_WEB_RUN_COMMAND in the test's environment would answer the
+    // search locally and never reach the routing under test.
+    let established = thread_store
+        .get::<super::WebSearchExtensionConfig>()
+        .expect("config at thread start");
+    thread_store.insert(super::WebSearchExtensionConfig {
+        local: None,
+        ..(*established).clone()
+    });
     let step_store = ExtensionData::new("step");
     step_store.insert(config.web_search_mode.value());
     let tools = extension.tools_for_step(&session_store, &thread_store, &step_store);

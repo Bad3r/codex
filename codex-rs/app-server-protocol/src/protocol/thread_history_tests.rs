@@ -1408,6 +1408,7 @@ fn reconstructs_tool_items_from_persisted_completion_events() {
                 "ref_id": "turn0search0",
                 "url": "https://example.com/codex",
             })]),
+            output: None,
         })
     );
     assert_eq!(
@@ -3147,12 +3148,62 @@ fn changed_rollout_item_reports_updated_existing_item_snapshot() {
                         queries: None,
                     }),
                     results: None,
+                    output: None,
                 }))
             }],
             changed_turns: Vec::new(),
             removed_turn_ids: Vec::new(),
         }
     );
+}
+
+#[test]
+fn web_search_end_keeps_the_response_of_the_completed_item() {
+    let turn_id = "turn-1";
+    let completed = WebSearchItem {
+        id: "search-1".into(),
+        query: "codex".into(),
+        action: Some(WebSearchAction::Search {
+            query: Some("codex".into()),
+            queries: None,
+        }),
+        results: None,
+        output: Some("Search result".into()),
+    };
+    let events = [
+        turn_started(turn_id),
+        EventMsg::WebSearchBegin(WebSearchBeginEvent {
+            call_id: "search-1".into(),
+        }),
+        EventMsg::ItemCompleted(ItemCompletedEvent {
+            content_token_count: None,
+            thread_id: ThreadId::new(),
+            turn_id: turn_id.to_string(),
+            item: CoreTurnItem::Extension(CoreExtensionItem::WebSearch(completed.clone())),
+            started_at_ms: Some(0),
+            completed_at_ms: 1_000,
+        }),
+        EventMsg::WebSearchEnd(WebSearchEndEvent {
+            call_id: "search-1".into(),
+            query: "codex".into(),
+            action: CoreWebSearchAction::Search {
+                query: Some("codex".into()),
+                queries: None,
+            },
+            results: None,
+        }),
+    ];
+    for mode in [ThreadHistoryMode::Legacy, ThreadHistoryMode::Paginated] {
+        let mut builder = ThreadHistoryBuilder::new();
+        for event in &events {
+            builder.handle_event_for_history_mode(event, mode);
+        }
+        let turns = builder.finish();
+        assert_eq!(
+            turns[0].item_payloads().collect::<Vec<_>>(),
+            vec![&ThreadItemPayload::WebSearch(completed.clone())]
+        );
+    }
 }
 
 #[test]
@@ -3284,6 +3335,7 @@ fn changed_rollout_items_dedupe_updated_item_snapshots() {
                         queries: None,
                     }),
                     results: None,
+                    output: None,
                 }))
             }],
             changed_turns: vec![ThreadHistoryTurnMetadata {

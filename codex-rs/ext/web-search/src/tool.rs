@@ -164,6 +164,7 @@ impl WebSearchTool {
                     query: String::new(),
                     action: None,
                     results: None,
+                    output: None,
                 },
                 EventMsg::WebSearchBegin(WebSearchBeginEvent {
                     call_id: call.call_id.clone(),
@@ -201,6 +202,9 @@ impl WebSearchTool {
                     query: query.clone(),
                     action: Some(command_action),
                     results: results.clone(),
+                    output: Some(match &output {
+                        Ok(text) | Err(text) => text.clone(),
+                    }),
                 },
                 EventMsg::WebSearchEnd(WebSearchEndEvent {
                     call_id: call.call_id.clone(),

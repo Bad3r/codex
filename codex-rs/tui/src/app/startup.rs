@@ -85,7 +85,7 @@ pub(super) fn prepare_fresh_startup_config(
     harness_overrides: &ConfigOverrides,
     environments: &EnvironmentManager,
 ) -> crate::projectless::AppliedDefaults {
-    super::new_session::overlay_new_session_defaults(
+    super::new_session::overlay_startup_defaults(
         config,
         &defaults.config,
         cli_kv_overrides,
@@ -391,20 +391,6 @@ impl App {
                 },
             );
         }
-        if matches!(&session_selection, SessionSelection::Fork(_)) {
-            // The app server resolves omitted overrides from the fork destination's config.
-            if harness_overrides.model.is_none()
-                && !super::new_session::has_launch_setting(&config, &cli_kv_overrides, "model")
-                && !super::new_session::has_launch_setting(
-                    &config,
-                    &cli_kv_overrides,
-                    "model_reasoning_effort",
-                )
-            {
-                config.model = None;
-                config.model_reasoning_effort = None;
-            }
-        }
         let resumed_cwd = match &session_selection {
             SessionSelection::Resume(target) => target.cwd.as_deref(),
             _ => None,
@@ -455,7 +441,17 @@ impl App {
             &cli_kv_overrides,
             &harness_overrides,
             &loader_overrides,
+            &config.config_layer_stack,
         );
+        if matches!(&session_selection, SessionSelection::Fork(_)) {
+            // Leave settings without a winning launch choice to the fork destination.
+            if launch_choices.model.is_none() {
+                config.model = None;
+            }
+            if launch_choices.effort.is_none() {
+                config.model_reasoning_effort = None;
+            }
+        }
         let bootstrap = match bootstrap {
             Some(bootstrap) => bootstrap,
             None => match startup_draft
@@ -482,6 +478,13 @@ impl App {
                 &mut config,
                 &defaults.config,
                 &cli_kv_overrides,
+            );
+        }
+        if fresh_start {
+            launch_choices.apply_model_defaults(app_server.managed_new_thread_defaults());
+            launch_choices.apply_tier_defaults(
+                app_server.managed_new_thread_defaults(),
+                startup_config.as_ref().map(|d| &d.config),
             );
         }
         launch_choices.apply_projectless_approval_policy(
@@ -736,6 +739,7 @@ impl App {
                 let model_settings = config_persistence::resume_model_settings_for_overrides(
                     &config,
                     &harness_overrides,
+                    Some(&launch_choices),
                 );
                 let permissions = if confirm_preset {
                     crate::resume_permissions::ResumePermissions::PRESET
@@ -761,7 +765,7 @@ impl App {
                             &local_settings,
                             resume_config.clone(),
                             target_session.thread_id,
-                            model_settings,
+                            model_settings.clone(),
                             permissions,
                         ),
                     )
@@ -824,7 +828,7 @@ impl App {
                             local_settings: &local_settings,
                         },
                         &target_session,
-                        action,
+                        action.clone(),
                         resumed,
                         async || {
                             startup_draft.flush_pending_events(tui).await?;
@@ -928,7 +932,7 @@ impl App {
                         local_settings: &local_settings,
                     },
                     &target_session,
-                    action,
+                    action.clone(),
                     forked,
                     async || {
                         startup_draft.flush_pending_events(tui).await?;
@@ -1626,11 +1630,9 @@ See the Codex keymap documentation for supported actions and examples."
                     .chat_widget
                     .rate_limit_refresh_interval()
                     .and_then(|interval| app.rate_limit_refresh_state.poll_deadline(interval));
-                let cloud_owner = (backends.is_listening(displayed_owner)
-                    && backends.session_at(displayed_session).thread_params_mode()
-                        == crate::ThreadParamsMode::Cloud
-                    && app.cloud_inventory_visible(displayed_owner))
-                .then_some(displayed_owner);
+                let cloud_owner = app
+                    .visible_cloud_inventory_owner()
+                    .filter(|&owner| backends.is_listening(owner));
                 if cloud_inventory_owner != cloud_owner {
                     cloud_inventory_owner = cloud_owner;
                     cloud_inventory_poll.reset();
@@ -1952,8 +1954,9 @@ See the Codex keymap documentation for supported actions and examples."
                         AppRunControl::Continue
                     }
                     _ = cloud_inventory_poll.tick(), if cloud_owner.is_some() => {
-                        let session = backends.session_at(displayed_session);
-                        if let AppServerRequestHandle::Cloud(handle) = session.request_handle() {
+                        if let Some(session) = cloud_owner.and_then(|owner| backends.session(owner))
+                            && let AppServerRequestHandle::Cloud(handle) = session.request_handle()
+                        {
                             app.poll_cloud_inventory(session, handle.has_attachment());
                         }
                         AppRunControl::Continue

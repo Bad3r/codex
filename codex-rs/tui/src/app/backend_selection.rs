@@ -302,7 +302,7 @@ impl App {
             )
             .await
         };
-        let Some((config, local_settings)) =
+        let Some((config, local_settings, choices)) =
             loaded.map_err(|error| format!("Failed to read new session defaults: {error}"))?
         else {
             return Ok(());
@@ -319,8 +319,11 @@ impl App {
         };
         let start = destination
             .start_thread_with_environment(
-                &local_settings,
-                &config,
+                crate::session_start::SessionStartConfig {
+                    local_settings: &local_settings,
+                    config: &config,
+                },
+                Some(choices),
                 /*session_start_source*/ None,
                 /*remote_cwd_override*/ None,
                 /*selected_profile*/ None,
@@ -529,13 +532,7 @@ impl App {
         self.reconnect = Default::default();
         if let Ok(mut state) = self.agents_overview.view_state.lock() {
             state.connection_notice = None;
-            state.has_more = self
-                .agents_overview
-                .has_more_for(&self.backend_registry, destination.backend_id());
-            state.refresh_failed = self
-                .agents_overview
-                .refresh_failed_backends
-                .contains(&destination.backend_id());
+            state.has_more = self.agents_overview.has_more(&self.backend_registry);
             state.restart_history_search();
         }
         self.rate_limit_hard_stop_generation = self.rate_limit_hard_stop_generation.wrapping_add(1);

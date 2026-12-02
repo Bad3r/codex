@@ -133,6 +133,12 @@ impl Drop for AgentsOverviewState {
 }
 
 impl App {
+    pub(super) fn agents_overview_present(&self) -> bool {
+        self.chat_widget
+            .selected_index_for_present_view(AGENTS_OVERVIEW_VIEW_ID)
+            .is_some()
+    }
+
     /// Read the selected row from its host, even while a dialog has focus.
     pub(super) fn overview_selected_index(&self) -> Option<usize> {
         let workspace = &self.agents_overview.workspace;
@@ -921,10 +927,8 @@ impl App {
                 } else {
                     target_thread.cwd.to_path_buf()
                 };
-                let current_cwd = self.config.cwd.to_path_buf();
                 match self
                     .rebuild_config_for_resume_or_fallback(
-                        &current_cwd,
                         config_cwd,
                         (&self.config, &self.local_settings),
                         &self.app_server_target,

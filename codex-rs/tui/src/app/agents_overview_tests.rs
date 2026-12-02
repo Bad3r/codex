@@ -932,6 +932,7 @@ async fn shared_overview_keeps_rows_and_replays_changes_over_stale_reads() -> Re
             &mut tui,
             &mut app_server,
             AppEvent::DynamicToolThreadStarted {
+                backend_id: None,
                 thread,
                 task_tools_available: false,
                 registered,
@@ -2223,16 +2224,29 @@ async fn shared_overview_shows_only_root_sessions() {
             "Previous conversation",
         )]),
     ));
-    let mut tui = crate::tui::test_support::make_test_tui().expect("test terminal");
-    let screen_size = tui.terminal.last_known_screen_size;
-    app.render_chat_widget_frame(&mut tui, screen_size)
-        .expect("render full-screen dashboard");
+    let screen_size = Size::new(/*width*/ 200, /*height*/ 24);
+    let mut tui =
+        crate::tui::test_support::make_test_tui_with_size(screen_size).expect("test terminal");
+    app.local_settings.tui.max_conversation_width = Some(80);
+    for owned in [true, false] {
+        tui.set_owned_screen(owned).unwrap();
+        let dashboard = super::super::test_support::side_frame(&mut app, &mut tui, screen_size)
+            .expect("render full-screen dashboard");
+        assert!(
+            dashboard.lines().any(|row| row
+                .split_once("Task details")
+                .is_some_and(|(before, _)| before.chars().count() >= 80)),
+            "{dashboard}"
+        );
+    }
     assert_eq!(tui.terminal.viewport_area.height, screen_size.height);
     app.agents_overview.view_state.lock().unwrap().completion =
         Some(crate::bottom_pane::ViewCompletion::Accepted);
     app.chat_widget.pre_draw_tick();
-    app.render_chat_widget_frame(&mut tui, screen_size)
+    let chat = app
+        .render_chat_widget_frame(&mut tui, screen_size)
         .expect("restore conversation after closing dashboard");
+    assert_eq!(chat.width, 80);
     assert!(tui.terminal.viewport_area.height < screen_size.height);
     assert!(app.has_emitted_history_lines);
 }
@@ -2832,6 +2846,7 @@ async fn overview_cold_resume_honors_working_directory_selection() -> Result<()>
         ("current", false, false),
         ("session", true, false),
         ("session", true, true),
+        ("session", false, true),
         ("session", false, false),
     ] {
         // Keep the large setup and cold-resume futures off the Windows test stack.
@@ -2873,7 +2888,7 @@ async fn overview_cold_resume_honors_working_directory_selection() -> Result<()>
             }
         });
         app.runtime_working_directory_override = runtime_cwd.then(|| chosen.to_path_buf());
-        let expected_cwd = if mode == "current" || cli_cwd || runtime_cwd {
+        let expected_cwd = if mode == "current" || cli_cwd {
             chosen
         } else {
             test_path_buf("/").abs()

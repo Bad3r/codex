@@ -54,13 +54,10 @@ impl ComposerImages {
         // Kitty can scale a nominal raster into its cell placement. Sixel needs physical pixels.
         let cell_size = terminal_cell_size()
             .or_else(|| (protocol != ImageProtocol::Sixel).then_some((8, 16)))?;
-        let background = crate::terminal_palette::default_bg()
-            .map(crate::style::user_message_bg_rgb)
-            .unwrap_or((48, 48, 48));
         let style = TileStyle {
             protocol,
             cell_size,
-            background,
+            background: crate::style::composer_bg_rgb(),
         };
         if previous.as_ref().is_some_and(|old| old.style == style) {
             return previous;

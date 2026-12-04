@@ -94,6 +94,7 @@ use codex_rmcp_client::StreamableHttpBearerToken;
 use codex_rmcp_client::StreamableHttpRedirectMode;
 use codex_rmcp_client::ToolWithConnectorId;
 use codex_rmcp_client::is_authentication_required_error;
+use codex_rmcp_client::startup_http_status;
 use futures::future::BoxFuture;
 use futures::future::FutureExt;
 use futures::future::Shared;
@@ -477,22 +478,19 @@ impl ManagedClientStartup {
             // HTTP startup and the optional grace deadline share one warning gate.
             if let Err(StartupOutcomeError::Failed {
                 error: detail,
+                http_status,
                 is_authentication_required,
                 ..
             }) = &outcome
             {
                 if let Some(warning_emitted) = startup_warning_emitted {
-                    let status = detail
-                        .split_once("unexpected server response: HTTP ")
-                        .and_then(|(_, response)| response.split_once(':'))
-                        .and_then(|(status, _)| status.parse::<u16>().ok());
                     let reason = if *is_authentication_required {
                         "authentication required; sign in to the MCP server"
-                    } else if status == Some(403) {
+                    } else if *http_status == Some(403) {
                         "HTTP 403 Forbidden"
-                    } else if status == Some(404) {
+                    } else if *http_status == Some(404) {
                         "HTTP 404 Not Found"
-                    } else if status.is_some() {
+                    } else if http_status.is_some() {
                         "HTTP response error"
                     } else if detail.contains("certificate") {
                         "TLS certificate error"
@@ -534,7 +532,7 @@ impl ManagedClientStartup {
 
 #[derive(Clone)]
 pub(crate) struct AsyncManagedClient {
-    pub(crate) ema_authority: Option<codex_rmcp_client::EmaRequestAuthority>,
+    pub(crate) ema_auth: Option<crate::ema_auth::EmaConnectionAuth>,
     pub(crate) client: ManagedClientFuture,
     pub(crate) is_codex_apps_mcp_server: bool,
     pub(crate) cached_server_info: Option<McpServerInfo>,
@@ -555,7 +553,7 @@ impl AsyncManagedClient {
     #[instrument(level = "trace", skip_all, fields(server_name = %server_key.name()))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        ema_auth: Option<crate::ema_auth::EmaAuthContext>,
+        ema_auth: Option<Result<crate::ema_auth::EmaConnectionAuth, StartupOutcomeError>>,
         server_key: McpServerKey,
         startup_submit_id: String,
         initial_measurement: Arc<OnceLock<StartupMeasurement>>,
@@ -598,18 +596,6 @@ impl AsyncManagedClient {
         )
         .then(|| Arc::new(AtomicBool::new(false)));
         let server_capabilities = Arc::new(StdMutex::new(None));
-        let ema_auth = ema_auth
-            .filter(|_| matches!(server.config().auth, McpServerAuth::EmaAuth))
-            .map(|auth| {
-                auth.map(|owner| crate::ema_auth::EmaConnectionAuth {
-                    authority: owner.authority.child(),
-                    owner,
-                })
-            });
-        let ema_authority = ema_auth
-            .as_ref()
-            .and_then(|auth| auth.as_ref().ok())
-            .map(|auth| auth.authority.clone());
         // Startup may publish a legacy catalog after negotiation. Only a dormant chat can
         // advertise it beforehand, and the pool must never put modern tools in that catalog.
         let pool_catalog = tool_catalog_cache_context
@@ -622,7 +608,7 @@ impl AsyncManagedClient {
             pool_catalog.clone()
         };
         let startup = Arc::new(ManagedClientStartup {
-            ema_auth,
+            ema_auth: ema_auth.clone(),
             originator: AuthStorageOriginator::current(),
             server_key,
             server,
@@ -723,7 +709,7 @@ impl AsyncManagedClient {
         });
         Self {
             client,
-            ema_authority,
+            ema_auth: ema_auth.and_then(Result::ok),
             is_codex_apps_mcp_server,
             cached_server_info,
             server_capabilities,
@@ -897,6 +883,7 @@ pub(crate) enum StartupOutcomeError {
     #[error("MCP startup failed: {error}")]
     Failed {
         error: String,
+        http_status: Option<u16>,
         is_authentication_required: bool,
         is_ema_authentication_required: bool,
         shutdown: Option<StartupShutdown>,
@@ -932,6 +919,7 @@ impl From<anyhow::Error> for StartupOutcomeError {
         let is_authentication_required = is_authentication_required_error(&error);
         Self::Failed {
             error: format!("{error:#}"),
+            http_status: startup_http_status(&error),
             is_authentication_required,
             is_ema_authentication_required: is_authentication_required
                 && (error.downcast_ref::<EmaTokenSourceError>().is_some()
@@ -1622,9 +1610,7 @@ pub(crate) async fn make_rmcp_client(
             ))
         })??;
         return auth
-            .owner
             .connect(
-                auth.authority,
                 server_key,
                 &server,
                 runtime_context.local_http_client(),

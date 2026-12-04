@@ -991,6 +991,7 @@ pub struct Config {
     /// file: CODEX_HOME/.credentials.json
     ///       This file will be readable to Codex and other applications running as the same user.
     /// auto (default): keyring if available, otherwise file.
+    /// disabled: Skip local credential reads, writes, deletes, and OAuth login.
     pub mcp_oauth_credentials_store_mode: OAuthCredentialsStoreMode,
 
     /// Optional fixed port to use for the local HTTP callback server used during MCP OAuth login.
@@ -2399,12 +2400,17 @@ pub fn deserialize_config_toml_with_base(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
-/// Validate user-visible feature settings against managed feature requirements.
+/// Validate explicit feature writes and the normalized features of the complete candidate.
 pub fn validate_feature_requirements_for_config_toml(
     cfg: &ConfigToml,
+    written_settings: &ConfigToml,
     feature_requirements: Option<&Sourced<FeatureRequirementsToml>>,
 ) -> std::io::Result<()> {
-    managed_features::validate_explicit_feature_settings_in_config_toml(cfg, feature_requirements)?;
+    managed_features::resolve_runtime_auth_mode(cfg, feature_requirements)?;
+    managed_features::validate_explicit_feature_settings_in_config_toml(
+        written_settings,
+        feature_requirements,
+    )?;
     managed_features::validate_feature_requirements_in_config_toml(cfg, feature_requirements)
 }
 
@@ -3609,10 +3615,10 @@ impl Config {
         // Packaged defaults supply a URL even when no override was configured.
         let chatgpt_base_url_is_explicit =
             config_layer_stack.requirements().chatgpt_base_url.is_some()
-                || config_layer_stack
+                || cfg.chatgpt_base_url.is_some() && config_layer_stack
                     .layers_high_to_low()
                     .find(|layer| layer.config.get("chatgpt_base_url").is_some())
-                    .map_or(cfg.chatgpt_base_url.is_some(), |layer| {
+                    .is_none_or(|layer| {
                         !matches!(layer.name, ConfigLayerSource::PackagedDefaults { .. })
                     });
         // Destructure every field to ensure ConfigRequirements additions are
@@ -3627,6 +3633,7 @@ impl Config {
             log_dir: _,
             model_catalog_json: _,
             model_provider: _,
+            allowed_model_providers: _,
             model_providers: _,
             check_for_update_on_startup: _,
             allow_login_shell: _,
@@ -4283,10 +4290,24 @@ impl Config {
             apply_default_gcp_auth(provider, &resolved_cwd);
         }
 
-        let model_provider_id = config_layer_stack.required_model_provider().map(str::to_string)
+        model_providers.retain(|id, _| requirements_toml.allows_model_provider(id));
+        let mut model_provider_id = config_layer_stack.required_model_provider().map(str::to_string)
             .or(model_provider)
             .or(cfg.model_provider)
-            .unwrap_or_else(|| "openai".to_string());
+            .unwrap_or_else(|| OPENAI_PROVIDER_ID.to_owned());
+        // A saved selection can name a provider defined only by the required server.
+        // Use the local default to fetch policy. Sessions require the applied bundle
+        // and resolve the original selection again against its providers.
+        if requirements_toml.config_server.is_some()
+            && config_layer_stack.applied_config_server().is_none()
+            && requirements_toml.model_provider.is_none()
+            && !model_providers.contains_key(&model_provider_id)
+        {
+            model_provider_id = requirements_toml.default_allowed_model_provider()
+                .unwrap_or(OPENAI_PROVIDER_ID)
+                .to_owned();
+        }
+        requirements_toml.check_model_provider(&model_provider_id)?;
         let model_provider = model_providers
             .get(&model_provider_id)
             .ok_or_else(|| {

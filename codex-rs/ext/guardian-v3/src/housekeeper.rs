@@ -41,6 +41,7 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Serialize)]
 struct RoutingInput<'a> {
+    source_count: usize,
     catalog: &'a BTreeMap<String, Option<String>>,
     sources: &'a [OriginalEvidence],
 }
@@ -48,8 +49,15 @@ struct RoutingInput<'a> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RoutingOutput {
-    routes: Vec<Vec<String>>,
+    routes: Vec<Route>,
     descriptions: Vec<DescriptionUpdate>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Route {
+    id: u64,
+    channels: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -114,7 +122,7 @@ impl Housekeeper {
     }
 
     /// Route one batch from this fixed capture and refresh its channel descriptions
-    /// in the same model call. Returns the number of newly routed originals; zero
+    /// in the same model call. Returns the number of consumed originals; zero
     /// means this capture is complete. Await completion before using its channel state.
     pub async fn route_next(
         &mut self,
@@ -181,6 +189,7 @@ impl Housekeeper {
             let policy = TruncationPolicy::Tokens(token_limit.min(self.sampler.input_limit));
             let input_budget = policy.byte_budget();
             let empty_input = RoutingInput {
+                source_count: 0,
                 catalog: &catalog,
                 sources: &[],
             };
@@ -191,14 +200,17 @@ impl Housekeeper {
             for source in pending.iter().take(max_sources) {
                 // Preserve the existing board's post-size limit, including source metadata.
                 let text = to_json_string_bounded(source, 64 * 1024)?;
-                // Every valid batch must route the first original to at least one channel.
+                // Skip sampling in shadow if even one copy of the first original exceeds capacity.
                 if texts.is_empty()
                     && let Some(size) = self.shadow_size
                 {
                     size.check_capacity(text.len() as u64)?;
                 }
+                let count = texts.len() + 1;
+                // The empty input already budgets one digit for source_count.
                 let added_bytes = text.len() + usize::from(!texts.is_empty());
-                if added_bytes > input_budget.saturating_sub(input_bytes) {
+                if added_bytes + count.ilog10() as usize > input_budget.saturating_sub(input_bytes)
+                {
                     break;
                 }
                 input_bytes += added_bytes;
@@ -213,17 +225,30 @@ impl Housekeeper {
                 Some(cancellation),
                 self.sampler.sample(texts.len(), |count| {
                     let input = RoutingInput {
+                        source_count: count,
                         catalog: &catalog,
                         sources: &pending[..count],
                     };
-                    let item = context_input("guardian_housekeeper_input", &input, policy)?;
-                    Ok((item, routing_schema(count)))
+                    context_input("guardian_housekeeper_input", &input, policy)
                 }),
             )
             .await
             .map_err(|reason| anyhow::anyhow!("housekeeper sampling: {reason:?}"))??;
             let sources = &pending[..source_count];
-            let destinations: BTreeSet<_> = output.routes.iter().flatten().collect();
+            let mut missing: BTreeSet<_> = sources.iter().map(|source| source.id.ordinal).collect();
+            let mut assignments = BTreeMap::new();
+            for route in output.routes {
+                if missing.remove(&route.id) {
+                    assignments.insert(route.id, route.channels);
+                } else {
+                    self.sampler.record_output_violation("unexpected_route_id");
+                }
+            }
+            let routes: Vec<_> = sources
+                .iter()
+                .map(|source| assignments.remove(&source.id.ordinal).unwrap_or_default())
+                .collect();
+            let destinations: BTreeSet<_> = routes.iter().flatten().collect();
             let mut descriptions = BTreeMap::new();
             for update in output.descriptions {
                 if destinations.contains(&update.channel) {
@@ -238,11 +263,10 @@ impl Housekeeper {
                     self.sampler.record_output_violation("unrouted_description");
                 }
             }
-            let valid = output.routes.len() == sources.len()
-                && output.routes.iter().all(|route| !route.is_empty())
-                && destinations
-                    .into_iter()
-                    .all(|name| catalog.contains_key(name) || descriptions.contains_key(name));
+            let valid = routes
+                .iter()
+                .flatten()
+                .all(|name| catalog.contains_key(name) || descriptions.contains_key(name));
             ensure!(
                 valid,
                 "housekeeper returned invalid source routes or descriptions"
@@ -254,7 +278,7 @@ impl Housekeeper {
                         .keys()
                         .filter(|name| !catalog.contains_key(*name))
                         .count();
-                    size.with_batch(catalog.len() + added, &output.routes, &texts)
+                    size.with_batch(catalog.len() + added, &routes, &texts)
                 })
                 .transpose()?;
             for (channel_name, mut description) in descriptions {
@@ -286,7 +310,7 @@ impl Housekeeper {
                         anyhow::anyhow!("upserting housekeeper channel: {reason:?}")
                     })??;
             }
-            for ((source, destinations), mut text) in sources.iter().zip(output.routes).zip(texts) {
+            for ((source, destinations), mut text) in sources.iter().zip(routes).zip(texts) {
                 // Drain this original on graceful unload. Account changes and the batch
                 // deadline still apply to each destination.
                 check_active(deadline, cancellation)?;
@@ -316,6 +340,14 @@ impl Housekeeper {
                         .await?;
                 }
                 self.delivery.acknowledge(snapshot, /*count*/ 1)?;
+                if destinations.is_empty() {
+                    let reason = if missing.contains(&source.id.ordinal) {
+                        "missing_route"
+                    } else {
+                        "empty_route"
+                    };
+                    self.sampler.record_output_violation(reason);
+                }
             }
             self.shadow_size = next_size;
             self.sampler.commit(batch);
@@ -339,13 +371,15 @@ impl Housekeeper {
     }
 }
 
-fn routing_schema(source_count: usize) -> serde_json::Value {
+pub(super) fn routing_schema() -> serde_json::Value {
     json!({
         "type":"object","additionalProperties":false,"required":["routes","descriptions"],
         "properties":{
-            "routes":{"type":"array","minItems":source_count,"maxItems":source_count,
-                "items":{"type":"array","description":"Distinct destinations for this one original.","minItems":1,
-                    "items":{"type":"string","description":"Stable, descriptive topic name, 1–128 UTF-8 bytes without edge whitespace or control characters."}}},
+            "routes":{"type":"array",
+                "items":{"type":"object","additionalProperties":false,"required":["id","channels"],
+                    "properties":{"id":{"type":"integer","minimum":0,"description":"Copy id.ordinal from the original."},
+                        "channels":{"type":"array","description":"One or more distinct destinations for this original.",
+                            "items":{"type":"string","description":"Stable, descriptive topic name, 1–128 UTF-8 bytes without edge whitespace or control characters."}}}}},
             "descriptions":{"type":"array","description":"New or changed cumulative summaries for channels used in routes.",
                 "items":{"type":"object","additionalProperties":false,"required":["channel","description"],
                     "properties":{"channel":{"type":"string"},

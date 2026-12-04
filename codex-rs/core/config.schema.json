@@ -949,6 +949,9 @@
             "code_mode_prewarm": {
               "type": "boolean"
             },
+            "code_mode_schema_composition": {
+              "type": "boolean"
+            },
             "code_mode_tool_description_first": {
               "type": "boolean"
             },
@@ -1274,6 +1277,9 @@
               "type": "boolean"
             },
             "omit_skill_descriptions": {
+              "type": "boolean"
+            },
+            "omit_tool_namespace_descriptions": {
               "type": "boolean"
             },
             "output_token_replay": {
@@ -8448,6 +8454,9 @@
         "code_mode_prewarm": {
           "type": "boolean"
         },
+        "code_mode_schema_composition": {
+          "type": "boolean"
+        },
         "code_mode_tool_description_first": {
           "type": "boolean"
         },
@@ -8773,6 +8782,9 @@
           "type": "boolean"
         },
         "omit_skill_descriptions": {
+          "type": "boolean"
+        },
+        "omit_tool_namespace_descriptions": {
           "type": "boolean"
         },
         "output_token_replay": {

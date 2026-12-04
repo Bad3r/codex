@@ -350,6 +350,8 @@ impl App {
                 self.continue_misalignment(app_server, review).await;
             }
             AppEvent::CloseMisalignmentReview => self.chat_widget.show_misalignment_policy_precaution(),
+            // A newer refresh can finish before the one background startup request.
+            AppEvent::SkillsListLoaded { .. } if self.skill_load_warnings.startup_complete => {}
             AppEvent::SkillsListLoaded { ref cwd, .. }
                 if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud
                     || self.chat_widget.session_cwd() != cwd =>
@@ -3597,8 +3599,29 @@ impl App {
             }
             AppEvent::SelectAgentsOverviewThread { thread_id }
                 if self.threads.overview.pending_archives.contains_key(&thread_id) => {}
-            AppEvent::SelectAgentsOverviewThread { thread_id } => {
-                match crate::boxed_future!(self.select_agents_overview_thread(tui, app_server, thread_id)).await? {
+            AppEvent::SelectAgentsOverviewThread { thread_id }
+            | AppEvent::RestoreArchivedAgentsOverviewThread { thread_id, .. } => {
+                let restoring = if let AppEvent::RestoreArchivedAgentsOverviewThread { scan_id, .. } = event {
+                    if !crate::boxed_future!(self.restore_archived_agents_overview_thread(tui, app_server, thread_id, scan_id)).await {
+                        return Ok(AppRunControl::Continue);
+                    }
+                    true
+                } else {
+                    false
+                };
+                let result = crate::boxed_future!(self.select_agents_overview_thread(tui, app_server, thread_id)).await;
+                if restoring {
+                    if let Err(error) = &result {
+                        self.show_agents_overview_error(Some("Unable to open restored task"), error.to_string());
+                        return Ok(AppRunControl::Continue);
+                    }
+                    if self.current_displayed_thread_id() == Some(thread_id)
+                        && let Ok(mut state) = self.agents_overview.view_state.lock()
+                    {
+                        state.finish_search();
+                    }
+                }
+                match result? {
                     AppRunControl::Continue
                         if self.primary_thread_id.is_none()
                             && self.overview_selected_index().is_none() => {
@@ -4270,8 +4293,8 @@ impl App {
                 self.chat_widget.set_status_line_branch(cwd, branch);
                 self.refresh_status_line();
             }
-            AppEvent::StatusLineGitSummaryUpdated { cwd, summary } => {
-                self.chat_widget.set_status_line_git_summary(cwd, summary);
+            AppEvent::StatusLineGitSummaryUpdated { task, summary } => {
+                self.chat_widget.set_status_line_git_summary(task, summary);
                 self.refresh_status_line();
             }
             AppEvent::StatusLineWorkspaceHeadlineUpdated { request_id, result } => {

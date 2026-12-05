@@ -702,7 +702,7 @@ async fn on_event_updates_status_from_shutdown_complete() {
 }
 
 #[tokio::test]
-async fn spawn_failure_context_distinguishes_execution_and_residency_capacity() {
+async fn live_subagent_limit_controls_execution_and_residency_capacity() {
     let mut harness = AgentControlHarness::new().await;
     harness
         .config
@@ -721,32 +721,16 @@ async fn spawn_failure_context_distinguishes_execution_and_residency_capacity() 
         .control
         .ensure_execution_capacity(MultiAgentVersion::V2, &source)
         .expect_err("running turn fills execution capacity");
-    drop(running);
-    harness
-        .control
-        .ensure_execution_capacity(MultiAgentVersion::V2, &source)
-        .expect("execution capacity released");
-
     let state = harness.control.runtime.upgrade().unwrap();
     let membership = harness.control.runtime.admit_start().unwrap();
-    let _resident = harness
+    let first = harness
         .control
-        .reserve_v2_residency_slot(
-            &state,
-            &harness.config,
-            &membership,
-            /*protected_thread_id*/ None,
-        )
+        .reserve_v2_residency_slot(&state, &harness.config, &membership, ThreadId::new())
         .await
         .expect("first pending resident fits");
     let residency_error = match harness
         .control
-        .reserve_v2_residency_slot(
-            &state,
-            &harness.config,
-            &membership,
-            /*protected_thread_id*/ None,
-        )
+        .reserve_v2_residency_slot(&state, &harness.config, &membership, ThreadId::new())
         .await
     {
         Ok(_) => panic!("pending resident fills residency capacity"),
@@ -771,6 +755,33 @@ async fn spawn_failure_context_distinguishes_execution_and_residency_capacity() 
             ),
         ],
     );
+
+    first.commit();
+    let runtime = harness.control.runtime.clone();
+    runtime.set_subagent_limit(/*limit*/ 2).unwrap();
+    let pending = harness
+        .control
+        .reserve_v2_residency_slot(&state, &harness.config, &membership, ThreadId::new())
+        .await
+        .expect("a second resident slot is available");
+    assert!(runtime.set_subagent_limit(/*limit*/ 1).is_err());
+    harness
+        .control
+        .ensure_execution_capacity(MultiAgentVersion::V3, &source)
+        .expect("the rejected change leaves room for a second worker");
+    drop(pending);
+    runtime.set_subagent_limit(/*limit*/ 1).unwrap();
+    assert!(
+        harness
+            .control
+            .ensure_execution_capacity(MultiAgentVersion::V2, &source)
+            .is_err()
+    );
+    drop(running);
+    harness
+        .control
+        .ensure_execution_capacity(MultiAgentVersion::V2, &source)
+        .expect("execution capacity released");
 }
 
 #[tokio::test]
@@ -879,7 +890,16 @@ async fn spawn_failure_context_preserves_shutdown_during_child_startup() {
 
 #[tokio::test]
 async fn cancelled_spawn_after_input_admission_discards_child() {
-    let harness = AgentControlHarness::new().await;
+    let mut harness = AgentControlHarness::new().await;
+    harness
+        .config
+        .features
+        .enable(Feature::MultiAgentV2)
+        .unwrap();
+    harness
+        .config
+        .multi_agent_v2
+        .max_concurrent_threads_per_session = 3;
     let state = harness.control.runtime.upgrade().expect("live manager");
     let parent_id = ThreadId::new();
     let mut spawn = harness.control.spawn(SpawnRequest {
@@ -918,6 +938,22 @@ async fn cancelled_spawn_after_input_admission_discards_child() {
         .await
         .expect("input admission completed before the settings barrier");
     {
+        // A delivery can pin the published child before spawn returns.
+        let _pin = harness
+            .control
+            .runtime
+            .pin_v2_residency(&child)
+            .await
+            .expect("pin published child")
+            .expect("V2 worker has a residency pin");
+        let membership = harness.control.runtime.admit_start().unwrap();
+        harness
+            .control
+            .reserve_v2_residency_slot(&state, &harness.config, &membership, ThreadId::new())
+            .await
+            .expect("the first delivery and the spawn reservation count the same worker");
+    }
+    {
         // Only the final status lookup now needs the manager lock. Cancel there,
         // after input admission but before the backend can return its receipt.
         let _threads = state.threads.write().await;
@@ -928,6 +964,14 @@ async fn cancelled_spawn_after_input_admission_discards_child() {
                 .is_pending()
         );
         drop(spawn);
+        // Cleanup is waiting for the registry lock and still owns the slot.
+        assert!(
+            harness
+                .control
+                .runtime
+                .check_subagent_limit(/*limit*/ 0)
+                .is_err()
+        );
     }
     assert!(
         harness.control.get_agent_metadata(child_id).is_none(),
@@ -942,6 +986,11 @@ async fn cancelled_spawn_after_input_admission_discards_child() {
         .wait()
         .await
         .expect("provisional cleanup releases tree membership");
+    harness
+        .control
+        .runtime
+        .check_subagent_limit(/*limit*/ 0)
+        .expect("the cancelled worker no longer occupies a slot");
     assert_eq!(
         harness
             .state_db
@@ -1493,6 +1542,14 @@ async fn check_v2_agent_reload(route: V2ReloadRoute) {
                 .input_queue
                 .drain_mailbox_input_items()
                 .await;
+            // Unloading the child freed its slot. Reserve it so reloading the
+            // child must evict its parent, exercising the authority handoff.
+            let state = control.runtime.upgrade().unwrap();
+            let membership = control.runtime.admit_start().unwrap();
+            let _pending = control
+                .reserve_v2_residency_slot(&state, &harness.config, &membership, ThreadId::new())
+                .await
+                .unwrap();
             harness
                 .manager
                 .ensure_multi_agent_v2_child_loaded(spawned_agent.thread_id)

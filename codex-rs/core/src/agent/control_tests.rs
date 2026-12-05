@@ -361,6 +361,69 @@ impl AgentControlHarness {
     }
 }
 
+/// A fresh child inherits both the retained audio reference and its review evidence.
+#[tokio::test]
+async fn fresh_child_retains_the_transcript_with_an_inherited_tool_recording() {
+    let harness = AgentControlHarness::new().await;
+    let (parent_thread_id, parent) = harness.start_thread().await;
+    let turn = parent.session.new_default_turn().await;
+    let file_id = "file_parent_recording";
+    let item = serde_json::from_value(serde_json::json!({
+        "type": "function_call_output",
+        "name": "recording",
+        "output": [{ "type": "input_audio", "file_id": file_id }],
+    }))
+    .expect("tool output");
+    let mut envelope = codex_history::ResponseItemEnvelope::new(item);
+    let metadata = envelope.metadata.get_or_insert_default();
+    metadata.retain_in_children = Some(true);
+    metadata.history_truncation_token_limit = Some(50);
+    metadata.tool_audio_budget_applied = true;
+    metadata.file_audio_transcripts.insert(
+        file_id.to_owned(),
+        Arc::from("Speech from the retained recording."),
+    );
+    parent
+        .session
+        .record_annotated_conversation_items(turn.as_ref(), turn.model_info(), vec![envelope])
+        .await;
+
+    let child = harness
+        .manager
+        .start_thread(StartThreadOptions {
+            session_source: Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id,
+                depth: 1,
+                agent_path: None,
+                agent_nickname: None,
+                agent_role: None,
+            })),
+            ..StartThreadOptions::new(harness.config.clone())
+        })
+        .await
+        .expect("start fresh child");
+
+    let history = child.thread.session.clone_history().await;
+    let inherited = history
+        .annotated_items()
+        .iter()
+        .find(|item| item.child_retention() == Some(true))
+        .expect("recorded inherited tool result");
+    assert_eq!(
+        inherited.item.file_audio_ids().next().map(String::as_str),
+        Some(file_id)
+    );
+    let metadata = inherited.metadata.as_ref().expect("inherited metadata");
+    assert!(metadata.tool_audio_budget_applied);
+    assert_eq!(
+        metadata
+            .file_audio_transcripts
+            .get(file_id)
+            .map(AsRef::as_ref),
+        Some("Speech from the retained recording."),
+    );
+}
+
 async fn persisted_originator(thread: &CodexThread) -> String {
     thread.ensure_rollout_materialized().await;
     thread
@@ -565,6 +628,7 @@ async fn on_event_updates_status_from_task_started() {
     let status = agent_status_from_event(&EventMsg::TurnStarted(TurnStartedEvent {
         turn_attribution: None,
         turn_id: "turn-1".to_string(),
+        client_turn_id: None,
         root_turn_id: None,
         trace_id: None,
         started_at: None,
@@ -590,6 +654,7 @@ async fn on_event_updates_status_from_task_complete() {
         let status = agent_status_from_event(&EventMsg::TurnComplete(TurnCompleteEvent {
             root_turn_id: None,
             turn_id: "turn-1".to_string(),
+            client_turn_id: None,
             started_at: None,
             last_agent_message: Some("done".to_string()),
             error,
@@ -618,6 +683,7 @@ async fn on_event_updates_status_from_turn_aborted() {
     let status = agent_status_from_event(&EventMsg::TurnAborted(TurnAbortedEvent {
         root_turn_id: None,
         turn_id: Some("turn-1".to_string()),
+        client_turn_id: None,
         started_at: None,
         reason: TurnAbortReason::Interrupted,
         error: None,
@@ -4604,6 +4670,7 @@ async fn multi_agent_v2_completion_ignores_dead_direct_parent() {
             EventMsg::TurnComplete(TurnCompleteEvent {
                 root_turn_id: None,
                 turn_id: tester_turn.sub_id.clone(),
+                client_turn_id: None,
                 started_at: None,
                 last_agent_message: Some("done".to_string()),
                 error: None,
@@ -4706,6 +4773,7 @@ async fn multi_agent_v2_completion_queues_message_for_direct_parent() {
             EventMsg::TurnComplete(TurnCompleteEvent {
                 root_turn_id: None,
                 turn_id: tester_turn.sub_id.clone(),
+                client_turn_id: None,
                 started_at: None,
                 last_agent_message: Some("done".to_string()),
                 error: None,

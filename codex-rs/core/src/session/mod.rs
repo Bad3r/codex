@@ -2843,6 +2843,7 @@ impl Session {
         let event = TurnStartedEvent {
             turn_attribution: (task_kind == TaskKind::Regular).then(|| turn_context.attribution()),
             turn_id: turn_context.sub_id.clone(),
+            client_turn_id: turn_context.client_turn_id.clone(),
             root_turn_id: Some(turn_context.root_turn_id()),
             trace_id: turn_context.trace_id.clone(),
             started_at: turn_context.turn_timing_state.started_at_unix_secs().await,
@@ -4269,7 +4270,7 @@ impl Session {
             .config
             .features
             .enabled(Feature::FileBackedToolAudio);
-        if file_backed {
+        let transcript_provider = if file_backed {
             Box::pin(file_audio::prepare_new_items(
                 &mut items,
                 self.services.image_store.as_ref(),
@@ -4278,8 +4279,16 @@ impl Session {
                 with_serialization_allowance(model_info.truncation_policy.into()).token_budget(),
             ))
             .await;
-        }
+            self.services
+                .thread_extension_data
+                .get::<AudioTranscriptProvider>()
+        } else {
+            None
+        };
         for envelope in &mut items {
+            if let Some(provider) = &transcript_provider {
+                audio_transcript_capture::capture_tool_audio(provider, envelope);
+            }
             let item = &mut envelope.item;
             if !file_backed {
                 prepare_audio_response_items(std::slice::from_mut(item));
@@ -4837,6 +4846,17 @@ impl Session {
             extension_data.insert(Arc::clone(&dynamic_tools));
             // Standalone and hosted search must use the same turn-scoped permission mode.
             extension_data.insert(turn_context.config.web_search_mode.value());
+            if turn_context.config.use_search_mcp == Some(true) {
+                extension_data.insert(codex_api::SearchMcpSettings {
+                    allowed_domains: turn_context
+                        .config
+                        .web_search_config
+                        .as_ref()
+                        .and_then(|search| search.filters.as_ref())
+                        .and_then(|filters| filters.allowed_domains.clone()),
+                    ephemeral: turn_context.config.ephemeral,
+                });
+            }
             extension_data.insert_arc(
                 self.host_skills_for_step(&turn_context, &environments)
                     .await,

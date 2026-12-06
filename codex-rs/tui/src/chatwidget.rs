@@ -539,6 +539,7 @@ pub(crate) struct ChatWidget {
     pub(crate) bidi_layout: bool,
     pub(crate) empty_state_animation:
         std::cell::RefCell<crate::empty_state_animation::EmptyStateAnimation>,
+    /// Saved thread preference. A model that requires Daybreak overrides this for its turns.
     pub(crate) daybreak_enabled: bool,
     app_event_tx: AppEventSender,
     codex_op_target: CodexOpTarget,
@@ -708,7 +709,7 @@ pub(crate) struct ChatWidget {
     active_side_conversation: bool,
     blocks_direct_input: bool,
     read_only_thread: Option<ReadOnlyThread>,
-    read_only_history: bool,
+    pub(crate) read_only_history: bool,
     thread_settings_confirmed: bool,
     confirmed_permissions: Option<Arc<crate::session_state::ConfirmedPermissions>>,
     provider_error: Option<codex_app_server_protocol::ModelProviderError>,

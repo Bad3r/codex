@@ -6,11 +6,10 @@ Scenario: One approval changes both settings for this turn and later turns in th
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=a7c46a0959d54866):
-        - namespace/functions; hash=81846de5bc4e7474
+00:additional_tools/developer (3; hash=70b97075c82326c5):
+        - namespace/functions; hash=261d473e36580e83
           - custom/exec
           - function/wait
-          - function/request_user_input
           - function/request_user_input_async
         - namespace/clock: Tools for reading and waiting on time.; hash=f402e8c5e9b5e317
           - function/sleep
@@ -29,6 +28,7 @@ Scenario: One approval changes both settings for this turn and later turns in th
     [03] <tools>
         Deferred tool namespaces:
         - codex_settings: Inspect your Codex settings, including reasoning effort and subagent concurrency. Propose changes for the user to approve.
+        - message_user: Ask the user questions.
         </tools>
 03:message/developer:
     <MULTI_AGENT_ROLE>
@@ -42,9 +42,14 @@ Scenario: One approval changes both settings for this turn and later turns in th
 -- request 2 (turn) --
 08:custom_tool_call/exec:text(ALL_TOOLS.filter(t => t.name.startsWith("codex_settings__")).map(t => t.name));
     const {supported_reasoning_efforts, ...before} = await tools.codex_settings__list({});
-    text(before);
+    function sortKeys(value) {
+      if (Array.isArray(value)) return value.map(sortKeys);
+      if (value === null || typeof value !== "object") return value;
+      return Object.fromEntries(Object.keys(value).sort().map(key => [key, sortKeys(value[key])]));
+    }
+    text(sortKeys(before));
     text(supported_reasoning_efforts.map(level => level.effort));
-    text(await tools.codex_settings__update({reasoning_effort: "high", max_concurrent_subagents: 8}));
+    text(sortKeys(await tools.codex_settings__update({reasoning_effort: "high", max_concurrent_subagents: 8})));
     const {reasoning_effort, max_concurrent_subagents} = await tools.codex_settings__list({});
     text({reasoning_effort, max_concurrent_subagents});
 09:custom_tool_call_output:Script completed

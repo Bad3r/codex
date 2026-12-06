@@ -61,7 +61,7 @@ async fn confirmation(test: &TestCodex) -> ElicitationRequestEvent {
     .await
 }
 
-#[test_case::test_case(""; "tools off")]
+#[test_case::test_case("", false; "tools off")]
 #[test_case::test_case(
     r#"
 [features]
@@ -69,18 +69,22 @@ config_tools = true
 [[skills.config]]
 name = "match-settings-to-the-task"
 enabled = false
-"#; "skill disabled"
+"#, true; "skill disabled"
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn settings_skill_respects_disabled_tools_and_skills(config: &str) -> Result<()> {
+async fn concurrency_hint_follows_config_tools_even_when_skill_is_disabled(
+    config: &str,
+    expect_hint: bool,
+) -> Result<()> {
     skip_if_no_network!(Ok(()));
     let (server, test) = settings_session_with_config(config).await?;
     let mock = core_test_support::responses::mount_sse_once(&server, sse_completed("done")).await;
     test.submit_text_turn("Plan the review.").await?;
-    assert!(
-        !mock
-            .single_request()
-            .body_contains_text("match-settings-to-the-task")
+    let request = mock.single_request();
+    assert!(!request.body_contains_text("- match-settings-to-the-task"));
+    assert_eq!(
+        request.body_contains_text("including you. This limit is configurable. If the user’s request suggests or the task could benefit from increasing the limit, consult the match-settings-to-the-task skill."),
+        expect_hint
     );
     Ok(())
 }
@@ -91,11 +95,17 @@ async fn live_settings_from_code_mode() -> Result<()> {
     let (server, test) = settings_session().await?;
     let mock = mount_sse_sequence(&server, vec![
         sse(vec![
+            // Cargo and Bazel can order JSON keys differently. Sort before text() serializes the results.
             ev_custom_tool_call("change", "exec", r#"text(ALL_TOOLS.filter(t => t.name.startsWith("codex_settings__")).map(t => t.name));
 const {supported_reasoning_efforts, ...before} = await tools.codex_settings__list({});
-text(before);
+function sortKeys(value) {
+  if (Array.isArray(value)) return value.map(sortKeys);
+  if (value === null || typeof value !== "object") return value;
+  return Object.fromEntries(Object.keys(value).sort().map(key => [key, sortKeys(value[key])]));
+}
+text(sortKeys(before));
 text(supported_reasoning_efforts.map(level => level.effort));
-text(await tools.codex_settings__update({reasoning_effort: "high", max_concurrent_subagents: 8}));
+text(sortKeys(await tools.codex_settings__update({reasoning_effort: "high", max_concurrent_subagents: 8})));
 const {reasoning_effort, max_concurrent_subagents} = await tools.codex_settings__list({});
 text({reasoning_effort, max_concurrent_subagents});"#),
             ev_completed("change"),
@@ -180,7 +190,7 @@ text({reasoning_effort, max_concurrent_subagents});"#),
     );
 
     let requests = mock.requests();
-    assert!(requests[0].body_contains_text("match-settings-to-the-task"));
+    assert!(requests[0].body_contains_text("- match-settings-to-the-task"));
     // The snapshot normalizes role instructions. Check the new count includes the lead.
     assert!(requests[1].body_contains_text("9 available concurrency slots"));
     insta::assert_snapshot!(context_snapshot::format_request_history_snapshot(

@@ -473,25 +473,13 @@ impl App {
                     }
                 }
             }
-            ServerRequest::PermissionsRequestApproval { params, .. } => {
-                // TODO(anp): Remove this native-path localization error path once core permission
-                // paths remain PathUri after crossing the app-server boundary.
-                let permissions = params.permissions.clone().try_into().map_err(|err| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("failed to localize requested filesystem paths: {err}"),
-                    )
-                })?;
-                Some(ThreadInteractiveRequest::Approval(
-                    ApprovalRequest::Permissions(PermissionsApprovalRequest {
-                        thread_id,
-                        thread_label,
-                        call_id: params.item_id.clone(),
-                        environment_id: params.environment_id.clone(),
-                        reason: params.reason.clone(),
-                        permissions,
-                    }),
-                ))
+            ServerRequest::PermissionsRequestApproval { request_id, params } => {
+                let request = PermissionsApprovalRequest::from_params(
+                    thread_label,
+                    request_id.clone(),
+                    params.clone(),
+                )?;
+                Some(ThreadInteractiveRequest::Approval(ApprovalRequest::Permissions(request)))
             }
             _ => None,
         })
@@ -1094,7 +1082,11 @@ impl App {
             .take_resolution_record(&thread_id.to_string(), op)
             .map_err(|err| color_eyre::eyre::eyre!(err))?
         else {
-            return Ok(false);
+            // Another client can resolve a prompt while our reply is queued.
+            return Ok(matches!(
+                op,
+                AppCommand::UserInputAnswer { .. } | AppCommand::RequestPermissionsResponse { .. }
+            ));
         };
         let Some(reply) = resolution.request.reply else {
             return Err(color_eyre::eyre::eyre!(
@@ -1109,6 +1101,13 @@ impl App {
                     "Failed to resolve app-server request for thread {thread_id}: {err}"
                 ));
             }
+        } else if self.current_displayed_thread_id() == Some(thread_id)
+            && let Some(cell) = resolution.history
+        {
+            // Leave the tool active and keep the result with the editor that answered.
+            self.chat_widget
+                .event_sender()
+                .send(AppEvent::InsertHistoryCell(cell));
         }
         if ThreadEventStore::op_can_change_pending_replay_state(op) {
             self.note_thread_outbound_op(thread_id, op).await;
@@ -2236,7 +2235,8 @@ impl App {
             }
         } else {
             self.skill_load_warnings.startup_complete = true;
-            self.app_event_tx.send(AppEvent::InsertHistoryCell(Box::new(
+            let widget_event_tx = self.chat_widget.event_sender();
+            widget_event_tx.send(AppEvent::InsertHistoryCell(Box::new(
                 // The per-file diagnostics already identify every affected skill.
                 history_cell::StartupWarningsCell::new(
                     warnings.into_iter().skip(/*n*/ 1).collect(),

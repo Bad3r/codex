@@ -773,7 +773,7 @@ impl App {
                     && self.chat_widget.is_archived_view()
                     && self.threads.thread_event_channels.get(&thread_id).is_some_and(|channel| !channel.archived)
                 {
-                    archived_thread::resume_displayed_thread(self, tui, app_server, thread_id).await;
+                    archived_thread::resume_after_unarchive(self, tui, app_server, thread_id).await;
                 }
             }
             AppEvent::ResumeSessionByIdOrName(id_or_name) => {
@@ -1401,9 +1401,11 @@ impl App {
             AppEvent::ImagesPrepared(id) => {
                 self.chat_widget.on_images_prepared(id);
             }
-            // The Cloud preview does not have a skills catalog.
+            // A queued refresh can outlive the switch to a Dot. Resuming a coding
+            // thread already reloads its skills. Cloud has no skills catalog.
             AppEvent::CodexOp(AppCommand::ListSkills { .. })
-                if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud => {}
+                if self.chat_widget.dot_room.is_some()
+                    || app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud => {}
             AppEvent::CodexOp(AppCommand::ListSkills { cwd, force_reload: true })
                 if self.awaiting_side_replay(tui)
                     && let Some(thread_id) = self.active_thread_id()
@@ -3430,28 +3432,8 @@ impl App {
             }
             AppEvent::SelectAgentsOverviewThread { thread_id }
                 if self.threads.overview.pending_archives.contains_key(&thread_id) => {}
-            AppEvent::SelectAgentsOverviewThread { thread_id }
-            | AppEvent::RestoreArchivedAgentsOverviewThread { thread_id, .. } => {
-                let restoring = if let AppEvent::RestoreArchivedAgentsOverviewThread { scan_id, .. } = event {
-                    if !crate::boxed_future!(self.restore_archived_agents_overview_thread(tui, app_server, thread_id, scan_id)).await {
-                        return Ok(AppRunControl::Continue);
-                    }
-                    true
-                } else {
-                    false
-                };
+            AppEvent::SelectAgentsOverviewThread { thread_id } => {
                 let result = crate::boxed_future!(self.select_agents_overview_thread(tui, app_server, thread_id)).await;
-                if restoring {
-                    if let Err(error) = &result {
-                        self.show_agents_overview_error(Some("Unable to open restored task"), error.to_string());
-                        return Ok(AppRunControl::Continue);
-                    }
-                    if self.current_displayed_thread_id() == Some(thread_id)
-                        && let Ok(mut state) = self.agents_overview.view_state.lock()
-                    {
-                        state.finish_search();
-                    }
-                }
                 match result? {
                     AppRunControl::Continue
                         if self.primary_thread_id.is_none()
@@ -3794,10 +3776,8 @@ impl App {
                 if let Some(doc) = self.threads.sidebars.get_mut(&Some(parent)).and_then(|pane| pane.documents.get_mut(&tab))
                     && doc.backend == backend_id
                 {
-                    if model_load && doc.model_loading() && app_server.backend_id() == backend_id {
-                        doc.finish_model_load(app_server, result).await;
-                        tui.frame_requester().schedule_frame();
-                    } else if doc.watch.as_ref().is_some_and(|(id, _)| *id == request) {
+                    let snapshot = model_load && doc.model_loading() && app_server.backend_id() == backend_id;
+                    if snapshot || doc.watch.as_ref().is_some_and(|(id, _)| *id == request) {
                         doc.loaded(result);
                         tui.frame_requester().schedule_frame();
                     }

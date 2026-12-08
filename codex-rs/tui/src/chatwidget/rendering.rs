@@ -125,6 +125,7 @@ impl BlockedThreadNotice<'_> {
             ReadOnlyThread::ExternalWriter => {
                 ("🔒  ", "This conversation is open in another app", "    ")
             }
+            ReadOnlyThread::Unarchived => ("", "This thread was unarchived", ""),
             ReadOnlyThread::Archived => ("", "This thread was archived", ""),
         };
         let title: Line<'static> = vec![prefix.into(), title.bold()].into();
@@ -394,10 +395,7 @@ impl ChatWidget {
             && self.no_modal_or_popup_active()
         {
             let mut column = FlexRenderable::new();
-            column.push(
-                /*flex*/ 0,
-                RenderableItem::Owned(Box::new(Paragraph::new(indicator.raw_lines()))),
-            );
+            column.push(/*flex*/ 0, RenderableItem::Borrowed(indicator));
             column.push(/*flex*/ 0, self.composer_pane_renderable(options));
             return RenderableItem::Owned(Box::new(column));
         }

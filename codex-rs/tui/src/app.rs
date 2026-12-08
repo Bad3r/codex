@@ -312,6 +312,8 @@ mod thread_event_buffer;
 mod thread_events;
 mod thread_goal_actions;
 mod thread_links;
+mod thread_open;
+use thread_open::ThreadOpenState;
 mod thread_routing;
 mod thread_session_state;
 mod thread_settings;
@@ -1137,9 +1139,8 @@ impl App {
             TuiEvent::Draw | TuiEvent::Resume | TuiEvent::Resize(_) | TuiEvent::FocusGained
         );
         if draws_history && self.model_preview_load.is_none() {
-            self.model_preview_load = self
-                .start_queued_model_document(tui, app_server, screen_size.width)
-                .await;
+            self.model_preview_load =
+                self.start_queued_model_document(tui, app_server, screen_size.width);
         }
         // Reflow and paint must agree on width. Final inserts still use the last
         // painted width until consolidation completes. Offline sessions drop those events.

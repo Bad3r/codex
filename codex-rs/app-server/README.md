@@ -19,6 +19,41 @@ With no capable connection when approval is requested, the command is rejected.
 Once an approved command starts, normal command execution events report its
 execution item.
 
+# Unique directory creation (experimental)
+
+`fs/createUniqueDirectory` creates missing ancestors, claims a fresh directory
+at a preferred absolute `path`, and optionally creates immediate children.
+
+```json
+{
+  "path": "/srv/runs/batch/report",
+  "resolveSymlinksThrough": "/srv/runs",
+  "subdirectories": ["data", "logs"]
+}
+```
+
+The server tries exclusive creation of `report`, `report-2` through
+`report-100`, then up to five UUID suffixes. The preferred name can be up
+to 218 UTF-8 bytes to leave room for the suffix.
+
+By default the server traverses the path without following symlinks.
+`resolveSymlinksThrough` allows symlinks through a trusted absolute ancestor
+of `path`, including the ancestor itself. In the example, `/srv/runs` may
+be a symlink. Each operation under its physical path, including creation
+of `batch`, `report`, `data` and `logs`, uses no-follow traversal. The
+server rejects `..` components in either input before creating anything.
+
+`subdirectories` accepts up to 16 distinct names of up to 255 bytes. The
+result contains the allocated absolute `path` and `subdirectoriesCreated`.
+The latter is true if all requested children were created, including when
+the list is empty. A failed child yields false and the server keeps the
+directory and any successful children.
+
+The name claim is atomic. Child creation and verification each use a fresh
+path lookup, so an external rename can replace a real directory between
+operations. After a lost response, retrying can create a second directory.
+Clients may fall back when the host explicitly rejects the method as unknown.
+
 # Thread memory summary (experimental)
 
 `thread/memory/read` takes `{threadId}` for a loaded thread and returns
@@ -744,7 +779,7 @@ return `null`. The ID belongs to the same account snapshot as the rest of the
 response. Clients should also accept an absent field from older app servers.
 PAT sessions continue to return no bearer token from `getAuthStatus`.
 
-The experimental `account/voiceSettings/read` method returns the selected ChatGPT voice and the available voice IDs and display names. Pass an ID as `{ "voice": "juniper" }` to `account/voiceSettings/write` to save it. Both methods use the connected app-server's ChatGPT account, including when the client connects to a remote host.
+The experimental `account/voiceSettings/read` method returns the selected ChatGPT voice and the available voice IDs, display names, descriptions, accents, and preview URLs. Pass an optional `spokenLanguage` to request localized previews. Pass an ID as `{ "voice": "juniper" }` to `account/voiceSettings/write` to save it. Both methods use the connected app-server's ChatGPT account, including when the client connects to a remote host.
 
 # Selected workspace routing
 
@@ -902,6 +937,13 @@ User-directed Git, SSH, shell, and other subprocess traffic retain their existin
 execution and sandbox policies.
 
 ### Configuration server sign-in during startup
+
+When Codex discovers OAuth endpoints for `[gateway.auth]` or
+`[config_server.oauth]`, it requests all scopes listed in the protected
+resource's `scopes_supported` field. If the field is absent, Codex requests
+no scopes. Set `scopes` in the same TOML table to override that list, or
+set `scopes = []` to request none. Explicit authorization and token URLs
+skip discovery.
 
 `codex app-server --print-startup-config` reads requirements without starting
 the app server. If a required configuration server uses OAuth and needs a new

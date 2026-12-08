@@ -258,16 +258,25 @@ fn apply_mcp_tool_exposure_policy(
     let apps_config = apps_config_from_layer_stack(&turn_context.config.config_layer_stack);
     let catalog = &mcp.config().mcp_server_catalog;
     let strict = code_mode_only_strict_3p_tools(turn_context, model_info);
+    let can_call_encrypted_tools = turn_context.config.model_provider_id
+        == codex_model_provider_info::OPENAI_PROVIDER_ID
+        && !strict
+        && !crate::guardian::is_basic_session_source(&turn_context.session_source);
+
     for tool in mcp.tools() {
         let tool_name = tool.canonical_tool_name();
         // Disabled, denied, app-only and over-budget MCP tools are absent from this set.
         if !registered_mcp_tools.contains(&tool_name) {
             continue;
         }
+        let encrypted = codex_tools::has_encrypted_arguments(&tool.tool.input_schema);
         let Some(server) = catalog.server(tool.server_key()) else {
+            if encrypted {
+                registry.remove(&tool_name);
+            }
             continue;
         };
-        omitted_exposures_by_tool
+        let omitted = omitted_exposures_by_tool
             .entry(tool_name)
             .or_insert_with(|| {
                 let connector_omissions = (tool.server_name() == CODEX_APPS_MCP_SERVER_NAME)
@@ -295,6 +304,20 @@ fn apply_mcp_tool_exposure_policy(
                 }
                 omitted
             });
+        if encrypted {
+            let supported_connector = server.is_host_owned_apps()
+                && codex_connectors::connector_supports_encrypted_arguments(
+                    &mcp.config().plugins,
+                    tool.connector_id.as_deref(),
+                );
+            let direct_allowed = !omitted.contains(ToolExposures::DIRECT);
+            if can_call_encrypted_tools && supported_connector && direct_allowed {
+                // Responses needs a native declaration with encryption markers before tool_search.
+                *omitted |= ToolExposures::CODE_MODE | ToolExposures::DEFERRED;
+            } else {
+                registry.remove(&tool.canonical_tool_name());
+            }
+        }
     }
 
     for tool in registry.entries_mut() {
@@ -1749,6 +1772,10 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
                         SpawnAgentToolOptions {
                             available_models: turn_context.available_models.clone(),
                             expose_service_tier,
+                            expose_environment_ids: turn_context
+                                .config
+                                .multi_agent_v2
+                                .expose_spawn_agent_environment_ids,
                             multi_agent_version: turn_context.multi_agent_version,
                             hide_model_catalog_in_context,
                             model_catalog_in_context: turn_context
@@ -1866,6 +1893,7 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
                     expose_agent_type: !turn_context.config.agent_roles.is_empty(),
                     hide_agent_type_model_reasoning: false,
                     expose_spawn_agent_model_overrides: true,
+                    expose_environment_ids: false,
                     expose_service_tier,
                     usage_hint_text: turn_context.config.multi_agent_v2.usage_hint_text.clone(),
                 }),
@@ -1991,4 +2019,4 @@ fn code_mode_namespace_name<'a>(
 
 #[cfg(test)]
 #[path = "spec_plan_tests.rs"]
-mod tests;
+pub(super) mod tests;

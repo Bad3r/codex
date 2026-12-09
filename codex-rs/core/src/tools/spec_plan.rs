@@ -202,9 +202,11 @@ pub(crate) fn build_tool_router(
         &registered_mcp_tools,
         &mut registry,
     );
+    let suppress_native = suppress_native_search(turn_context, apps_enabled);
     let standalone_web_search_tool = append_extension_tool_executors(
         turn_context,
         model_info,
+        suppress_native,
         extension_tool_executors(session, step_store),
         &mut registry,
     );
@@ -212,6 +214,7 @@ pub(crate) fn build_tool_router(
     let hosted_specs = hosted_model_tool_specs(
         turn_context,
         model_info,
+        suppress_native,
         standalone_web_search_tool.as_slice(),
     );
 
@@ -258,16 +261,25 @@ fn apply_mcp_tool_exposure_policy(
     let apps_config = apps_config_from_layer_stack(&turn_context.config.config_layer_stack);
     let catalog = &mcp.config().mcp_server_catalog;
     let strict = code_mode_only_strict_3p_tools(turn_context, model_info);
+    let can_call_encrypted_tools = turn_context.config.model_provider_id
+        == codex_model_provider_info::OPENAI_PROVIDER_ID
+        && !strict
+        && !crate::guardian::is_basic_session_source(&turn_context.session_source);
+
     for tool in mcp.tools() {
         let tool_name = tool.canonical_tool_name();
         // Disabled, denied, app-only and over-budget MCP tools are absent from this set.
         if !registered_mcp_tools.contains(&tool_name) {
             continue;
         }
+        let encrypted = codex_tools::has_encrypted_arguments(&tool.tool.input_schema);
         let Some(server) = catalog.server(tool.server_key()) else {
+            if encrypted {
+                registry.remove(&tool_name);
+            }
             continue;
         };
-        omitted_exposures_by_tool
+        let omitted = omitted_exposures_by_tool
             .entry(tool_name)
             .or_insert_with(|| {
                 let connector_omissions = (tool.server_name() == CODEX_APPS_MCP_SERVER_NAME)
@@ -295,6 +307,20 @@ fn apply_mcp_tool_exposure_policy(
                 }
                 omitted
             });
+        if encrypted {
+            let supported_connector = server.is_host_owned_apps()
+                && codex_connectors::connector_supports_encrypted_arguments(
+                    &mcp.config().plugins,
+                    tool.connector_id.as_deref(),
+                );
+            let direct_allowed = !omitted.contains(ToolExposures::DIRECT);
+            if can_call_encrypted_tools && supported_connector && direct_allowed {
+                // Responses needs a native declaration with encryption markers before tool_search.
+                *omitted |= ToolExposures::CODE_MODE | ToolExposures::DEFERRED;
+            } else {
+                registry.remove(&tool.canonical_tool_name());
+            }
+        }
     }
 
     for tool in registry.entries_mut() {
@@ -393,9 +419,11 @@ pub(crate) fn append_source_tools(
     for tool in mcp_tools {
         registry.register_external_with_exposure(tool.runtime, tool.exposure);
     }
+    let suppress_native = suppress_native_search(turn_context, turn_context.apps_enabled());
     let standalone_web_search_tool = append_extension_tool_executors(
         turn_context,
         model_info,
+        suppress_native,
         extension_tool_executors,
         registry,
     );
@@ -403,6 +431,7 @@ pub(crate) fn append_source_tools(
     hosted_model_tool_specs(
         turn_context,
         model_info,
+        suppress_native,
         standalone_web_search_tool.as_slice(),
     )
 }
@@ -827,6 +856,7 @@ fn spec_for_model_request(
 fn hosted_model_tool_specs(
     turn_context: &TurnContext,
     model_info: &ModelInfo,
+    suppress_native: bool,
     registered_extension_tool_names: &[ToolName],
 ) -> Vec<ToolSpec> {
     // Responses Lite accepts schemas for client-executed tools, not hosted Responses tools.
@@ -839,7 +869,7 @@ fn hosted_model_tool_specs(
         && registered_extension_tool_names.contains(&ToolName::namespaced("web", "run"));
     // `Some(Cached/Live/Disabled)` are the options for mode when standalone search is unavailable
     // and the provider supports hosted search. `None` prevents emitting a hosted search tool.
-    let web_search_mode = (turn_context.config.use_search_mcp != Some(true)
+    let web_search_mode = (!suppress_native
         && !standalone_web_search_available
         && turn_context.provider.capabilities().web_search)
         .then_some(turn_context.config.web_search_mode.value());
@@ -1347,6 +1377,16 @@ fn add_core_tool_sources(context: &CoreToolPlanContext<'_>, registry: &mut ToolR
     add_mcp_resource_tools(context, registry);
     add_core_utility_tools(context, registry, id_only_context);
     add_collaboration_tools(context, registry);
+}
+
+fn suppress_native_search(turn: &TurnContext, apps_enabled: bool) -> bool {
+    turn.config.use_search_mcp == Some(true)
+        && apps_enabled
+        && turn
+            .config
+            .features
+            .required_value(Feature::StandaloneWebSearch)
+            != Some(true)
 }
 
 fn standalone_web_search_enabled(turn_context: &TurnContext, model_info: &ModelInfo) -> bool {
@@ -1941,11 +1981,12 @@ fn append_tool_search_executor(
 fn append_extension_tool_executors(
     turn_context: &TurnContext,
     model_info: &ModelInfo,
+    suppress_native: bool,
     executors: impl IntoIterator<Item = Arc<dyn ToolExecutor>>,
     registry: &mut ToolRegistry,
 ) -> Option<ToolName> {
-    let standalone_web_search_enabled = turn_context.config.use_search_mcp != Some(true)
-        && standalone_web_search_enabled(turn_context, model_info);
+    let standalone_web_search_enabled =
+        !suppress_native && standalone_web_search_enabled(turn_context, model_info);
     let web_search_mode_on = turn_context.config.web_search_mode.value() != WebSearchMode::Disabled;
     let mut standalone_web_search_tool = None;
 
@@ -1996,4 +2037,4 @@ fn code_mode_namespace_name<'a>(
 
 #[cfg(test)]
 #[path = "spec_plan_tests.rs"]
-mod tests;
+pub(super) mod tests;

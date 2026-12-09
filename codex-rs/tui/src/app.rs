@@ -312,10 +312,13 @@ mod thread_event_buffer;
 mod thread_events;
 mod thread_goal_actions;
 mod thread_links;
+mod thread_open;
+use thread_open::ThreadOpenState;
 mod thread_routing;
 mod thread_session_state;
 mod thread_settings;
 mod thread_title;
+mod thread_view_lifecycle;
 pub(crate) mod thread_views;
 mod transcript_export;
 pub(crate) use transcript_export::ExportConflict;
@@ -566,7 +569,11 @@ fn resumable_thread(
 }
 
 fn rollout_path_is_resumable(rollout_path: &Path) -> bool {
-    std::fs::metadata(rollout_path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+    std::fs::metadata(rollout_path).is_ok_and(is_saved_rollout)
+}
+
+fn is_saved_rollout(metadata: std::fs::Metadata) -> bool {
+    metadata.is_file() && metadata.len() > 0
 }
 
 #[derive(Debug, Default)]
@@ -702,7 +709,7 @@ pub(crate) struct App {
     /// modal's terminal input has not settled.
     startup_pending_protected_request: bool,
     /// Invalidates in-flight full rate-limit reads when a newer rolling hard stop arrives.
-    account_email_request_id: Option<uuid::Uuid>,
+    account_email_request_id: Option<Box<account_status::AccountEmailRequestId>>,
     rate_limit_hard_stop_generation: u64,
     rate_limit_refresh_state: rate_limit_refresh::RateLimitRefreshState,
     pending_mcp_login_start: Option<PendingMcpLoginStart>,
@@ -1782,6 +1789,7 @@ impl Drop for App {
     }
 }
 
+pub(crate) mod terminal_resume;
 #[cfg(test)]
 pub(super) mod test_support;
 #[cfg(test)]

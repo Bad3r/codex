@@ -57,6 +57,7 @@ use codex_skills::SkillError;
 use codex_thread_context_ids::ThreadContextIds;
 use codex_utils_git_discovery::GitRootDiscovery;
 use codex_utils_path::replace_path_and_deduplicate;
+use futures::FutureExt;
 use std::sync::OnceLock;
 use tokio::sync::Semaphore;
 use tokio_util::task::TaskTracker;
@@ -93,7 +94,7 @@ pub(crate) struct Session {
     pub(super) state: Mutex<SessionState>,
     /// Serializes initial prefix publication until its reference context is installed.
     pub(super) initial_context_publication: Semaphore,
-    /// Orders accepted settings commits and their persisted events with compaction checkpoints.
+    /// Orders settings, retained context and realtime carryover with compaction checkpoints.
     /// Keep this separate from `state` so storage I/O does not block runtime state access.
     pub(super) thread_settings_persistence: Arc<Semaphore>,
     pub(super) code_mode_message_tasks: CodeModeMessageTasks,
@@ -824,10 +825,20 @@ impl Session {
     pub(crate) fn with_window_and_fork_metadata(
         &self,
         turn_context: &TurnContext,
-        responses_metadata: CodexResponsesMetadata,
+        mut responses_metadata: CodexResponsesMetadata,
         window_number: u64,
         context_window_id: ContextWindowId,
     ) -> CodexResponsesMetadata {
+        if matches!(
+            responses_metadata.request_kind,
+            Some(CodexResponsesRequestKind::Turn | CodexResponsesRequestKind::Compaction(_))
+        ) && crate::guardian::is_basic_session_source(&turn_context.session_source)
+        {
+            responses_metadata.guardian_replay_tool = self
+                .services
+                .thread_extension_data
+                .get::<codex_tools::ResponsesApiNamespace>();
+        }
         CodexResponsesMetadata {
             history_initialization: Some(self.history_initialization),
             window_number: Some(window_number),
@@ -1740,14 +1751,15 @@ impl Session {
                 "session_init.thread_name_lookup",
                 otel.name = "session_init.thread_name_lookup",
             ));
-            let (instruction_refresh, plugin_skill_errors, thread_name) = tokio::join!(
-                agents_md_manager.refresh(config.as_ref(), &resolved_environments),
-                plugin_skill_warmup,
-                thread_name_lookup,
-            );
-            let (agents_md_result, instruction_warnings) = instruction_refresh;
-            // TODO(anp): Present AGENTS.md discovery errors more clearly to the user.
-            agents_md_result?;
+            // A stalled instruction read can also block skill discovery on the same executor.
+            let (instruction_warnings, plugin_skill_errors, thread_name) = tokio::try_join!(
+                // TODO(anp): Present AGENTS.md discovery errors more clearly to the user.
+                agents_md_manager
+                    .refresh(config.as_ref(), &resolved_environments)
+                    .map(|(result, warnings)| result.map(|_| warnings)),
+                plugin_skill_warmup.map(Ok),
+                thread_name_lookup.map(Ok),
+            )?;
             post_session_configured_events.extend(instruction_warnings.into_iter().map(
                 |message| Event {
                     id: INITIAL_SUBMIT_ID.to_owned(),
@@ -2172,6 +2184,7 @@ impl Session {
                 time_provider,
                 model_client,
                 executed_tool_calls: executed_tool_calls.clone(),
+                critical_path_blockers: Default::default(),
                 code_mode_service: crate::tools::code_mode::CodeModeService::new(
                     thread_id,
                     Arc::clone(&code_mode_session_provider),

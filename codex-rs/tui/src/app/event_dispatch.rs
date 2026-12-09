@@ -56,7 +56,7 @@ impl App {
         app_server: &'a mut AppServerSession,
         event: AppEvent,
     ) -> futures::future::LocalBoxFuture<'a, Result<AppRunControl>> {
-        let Some(event) = self.route_thread_view_event(app_server, event) else {
+        let Some(event) = self.route_thread_view_event(tui, app_server, event) else {
             return Box::pin(async { Ok(AppRunControl::Continue) });
         };
         // Opening a Dot constructs a chat widget. Poll it without the larger dispatcher frame.
@@ -773,7 +773,7 @@ impl App {
                     && self.chat_widget.is_archived_view()
                     && self.threads.thread_event_channels.get(&thread_id).is_some_and(|channel| !channel.archived)
                 {
-                    archived_thread::resume_displayed_thread(self, tui, app_server, thread_id).await;
+                    archived_thread::resume_after_unarchive(self, tui, app_server, thread_id).await;
                 }
             }
             AppEvent::ResumeSessionByIdOrName(id_or_name) => {
@@ -1401,9 +1401,11 @@ impl App {
             AppEvent::ImagesPrepared(id) => {
                 self.chat_widget.on_images_prepared(id);
             }
-            // The Cloud preview does not have a skills catalog.
+            // Starting or resuming a coding thread reloads its skills.
+            // Cloud has no skills catalog.
             AppEvent::CodexOp(AppCommand::ListSkills { .. })
-                if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud => {}
+                if self.active_thread_id().is_none()
+                    || app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud => {}
             AppEvent::CodexOp(AppCommand::ListSkills { cwd, force_reload: true })
                 if self.awaiting_side_replay(tui)
                     && let Some(thread_id) = self.active_thread_id()
@@ -1661,9 +1663,18 @@ impl App {
                     });
             }
             AppEvent::AccountEmailLoaded { request_id, email, workspace, plan_type } => {
-                if self.account_email_request_id == Some(request_id) {
-                    self.account_email_request_id = None;
-                    self.chat_widget.on_account_email_loaded(email, workspace, plan_type);
+                if let Some(request) = self.account_email_request_id.take_if(|r| r.id == request_id)
+                    && request.backend_id == app_server.backend_id()
+                {
+                    let selected = self.thread_views.current_key();
+                    for (key, widget) in self.displayed_backend_editors(request.backend_id) {
+                        if widget.quota_provider_id() == request.provider_id
+                            && widget.config_ref().model_providers.get(&request.provider_id) == request.provider.as_ref()
+                            && (key == selected || (request.uses_openai_auth && widget.requires_openai_auth))
+                        {
+                            widget.on_account_email_loaded(email.clone(), workspace.clone(), plan_type);
+                        }
+                    }
                 }
             }
             AppEvent::SecuritySetupLoaded { request_id, identity, notice } => {
@@ -3430,28 +3441,8 @@ impl App {
             }
             AppEvent::SelectAgentsOverviewThread { thread_id }
                 if self.threads.overview.pending_archives.contains_key(&thread_id) => {}
-            AppEvent::SelectAgentsOverviewThread { thread_id }
-            | AppEvent::RestoreArchivedAgentsOverviewThread { thread_id, .. } => {
-                let restoring = if let AppEvent::RestoreArchivedAgentsOverviewThread { scan_id, .. } = event {
-                    if !crate::boxed_future!(self.restore_archived_agents_overview_thread(tui, app_server, thread_id, scan_id)).await {
-                        return Ok(AppRunControl::Continue);
-                    }
-                    true
-                } else {
-                    false
-                };
+            AppEvent::SelectAgentsOverviewThread { thread_id } => {
                 let result = crate::boxed_future!(self.select_agents_overview_thread(tui, app_server, thread_id)).await;
-                if restoring {
-                    if let Err(error) = &result {
-                        self.show_agents_overview_error(Some("Unable to open restored task"), error.to_string());
-                        return Ok(AppRunControl::Continue);
-                    }
-                    if self.current_displayed_thread_id() == Some(thread_id)
-                        && let Ok(mut state) = self.agents_overview.view_state.lock()
-                    {
-                        state.finish_search();
-                    }
-                }
                 match result? {
                     AppRunControl::Continue
                         if self.primary_thread_id.is_none()

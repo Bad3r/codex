@@ -11,14 +11,23 @@ impl ChatWidget {
         &self.app_event_tx
     }
 
-    pub(crate) fn set_dot_typing(&mut self, typing: bool) {
+    pub(crate) fn park_view(&mut self, key: crate::backend_id::ThreadKey) {
+        self.view_id().set_parked_key(Some(key));
+        self.statusline_read = None;
+    }
+
+    pub(crate) fn set_dot_typing(&mut self, label: Option<&crate::dot::typing::Label>) {
         use crate::dot::cell::TypingIndicator;
 
-        if typing == self.dot_typing.is_some() {
+        if self.dot_typing.as_ref().map(|indicator| &indicator.label) == label {
             return;
         }
-        self.dot_typing = typing.then(|| TypingIndicator {
-            started_at: tokio::time::Instant::now(),
+        self.dot_typing = label.map(|label| TypingIndicator {
+            label: label.clone(),
+            started_at: self
+                .dot_typing
+                .as_ref()
+                .map_or_else(tokio::time::Instant::now, |i| i.started_at),
             motion: crate::motion::MotionMode::from_animations_enabled(
                 self.local_settings.tui.animations && self.local_settings.tui.effects.progress,
             ),
@@ -239,7 +248,7 @@ impl ChatWidget {
             suppress_image_paste_until: Instant::now(),
             copy_last_response_binding,
             running_commands: HashMap::new(),
-            collab_agent_metadata: HashMap::new(),
+            collab_agent_metadata: Arc::default(),
             pending_collab_spawn_requests: HashMap::new(),
             suppressed_exec_calls: HashSet::new(),
             last_unified_wait: None,

@@ -305,6 +305,7 @@ fn thread_links_navigate_and_missing_threads_preserve_the_draft() -> Result<()> 
                     "grandchild",
                     "grandchild v1",
                     "archived",
+                    "archived search result",
                     "archived child",
                     "archived tree",
                     "archived tree v2",
@@ -446,9 +447,20 @@ fn thread_links_navigate_and_missing_threads_preserve_the_draft() -> Result<()> 
             let input = app.chat_widget.capture_thread_input_state().unwrap();
             app.agents_overview.input_states.insert(root, input);
         }
-        app.open_url_in_browser(format!("codex://threads/{target}"));
-        let event = events.try_recv()?;
-        assert_matches!(&event, AppEvent::OpenThreadLink { thread_id } if *thread_id == target);
+        let event = if scenario == "archived search result" {
+            // Search sees the archive while the displayed writer snapshot still lacks its history.
+            let session = test_thread_session(target, app.config.cwd.to_path_buf());
+            app.enqueue_primary_thread_session(session, Vec::new()).await?;
+            archived_thread::show_read_only_thread(&mut app, target, crate::chatwidget::ReadOnlyThread::ExternalWriter);
+            app.backend_registry.observe(app_server.backend_id(), target);
+            app.threads.overview.archived_threads.insert(target);
+            AppEvent::SelectAgentsOverviewThread { thread_id: target }
+        } else {
+            app.open_url_in_browser(format!("codex://threads/{target}"));
+            let event = events.try_recv()?;
+            assert_matches!(&event, AppEvent::OpenThreadLink { thread_id } if *thread_id == target);
+            event
+        };
         Box::pin(app.handle_event(&mut tui, &mut app_server, event)).await?;
         assert_eq!(
             (app.primary_thread_id, app.active_thread_id()),
@@ -525,6 +537,10 @@ fn thread_links_navigate_and_missing_threads_preserve_the_draft() -> Result<()> 
             );
             Box::pin(app.select_agent_thread(&mut tui, &mut app_server, target)).await?;
         }
+        if scenario == "archived search result" {
+            let snapshot = app.snapshot_for_replay(target).await.unwrap();
+            assert!(serde_json::to_string(&snapshot.turns)?.contains("Linked conversation"));
+        }
         if scenario.starts_with("archived") {
             assert!(app.chat_widget.is_archived_view());
             insta::allow_duplicates! {
@@ -551,6 +567,13 @@ fn thread_links_navigate_and_missing_threads_preserve_the_draft() -> Result<()> 
             Box::pin(app.handle_key_event(&mut tui, &mut app_server, KeyCode::Char('u').into()))
                 .await;
             assert!(!app.chat_widget.is_archived_view());
+            if scenario == "archived search result" {
+                // Both caches missed the restore. Enter must still find the live conversation.
+                app.threads.overview.archived_threads.insert(target);
+                archived_thread::show_read_only_thread(&mut app, target, crate::chatwidget::ReadOnlyThread::Archived);
+                Box::pin(app.select_agents_overview_thread(&mut tui, &mut app_server, target)).await?;
+                assert!(!app.chat_widget.is_read_only_view());
+            }
             if scenario.starts_with("archived tree") {
                 assert!(
                     Box::pin(app_server.resume_thread(
@@ -660,6 +683,11 @@ async fn collab_history_resolves_replayed_and_live_names_in_background() -> Resu
     parked.cells = app.transcript_cells.clone();
     let parked_id = ThreadId::new();
     app.threads.side_companions.insert(parked_id, parked);
+    let (widget, _, _, _) = boxed_future!(make_chatwidget_manual_with_sender()).await;
+    let mut editor = crate::app::thread_views::ThreadView::new(widget);
+    editor.transcript_cells = app.transcript_cells.clone();
+    let editor_key = app.thread_view_key(ThreadId::new());
+    app.thread_views.insert(editor_key, editor);
     // The wait is queued before the name arrives, but inserted after the lookup completes.
     app.handle_thread_event_now(ThreadBufferedEvent::Notification(Box::new(
         ServerNotification::ItemStarted(ItemStartedNotification::new(
@@ -711,6 +739,11 @@ async fn collab_history_resolves_replayed_and_live_names_in_background() -> Resu
 
     • Waiting for Kepler [explorer]
     ");
+    let editor = app.thread_views.get(editor_key).expect("parked editor");
+    assert_eq!(
+        text(editor.transcript_cells[0].transcript_hyperlink_lines(/*width*/ 80)),
+        "• Spawned Kepler [explorer]"
+    );
     assert_eq!(
         text(
             app.threads.side_companions[&parked_id].cells[0]

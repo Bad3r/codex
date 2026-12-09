@@ -6990,6 +6990,137 @@ class TurnStartedThreadTimelineEntry(BaseModel):
     type: Annotated[Literal["turnStarted"], Field(title="TurnStartedThreadTimelineEntryType")]
 
 
+class LifecycleThreadTurnAgentActivity(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    agent_path: Annotated[str, Field(alias="agentPath")]
+    agent_thread_id: Annotated[str, Field(alias="agentThreadId")]
+    kind: SubAgentActivityKind
+    model: str | None = None
+    type: Annotated[Literal["lifecycle"], Field(title="LifecycleThreadTurnAgentActivityType")]
+
+
+class CollaborationThreadTurnAgentActivity(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    assignment_preview: Annotated[
+        str | None,
+        Field(
+            alias="assignmentPreview",
+            description="Bounded title input for each recipient. Null preserves the prior assignment unless deferred.",
+        ),
+    ] = None
+    assignment_preview_deferred: Annotated[
+        bool | None,
+        Field(
+            alias="assignmentPreviewDeferred",
+            description="The assignment changed. Read the source item to display its title.",
+        ),
+    ] = None
+    model: str | None = None
+    sender_thread_id: Annotated[str, Field(alias="senderThreadId")]
+    status: CollabAgentToolCallStatus
+    tool: CollabAgentTool
+    type: Annotated[
+        Literal["collaboration"], Field(title="CollaborationThreadTurnAgentActivityType")
+    ]
+
+
+class ParticipantThreadTurnAgentActivity(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    receiver_index: Annotated[int | None, Field(alias="receiverIndex", ge=0)] = None
+    status: CollabAgentStatus | None = None
+    thread_id: Annotated[str, Field(alias="threadId")]
+    type: Annotated[Literal["participant"], Field(title="ParticipantThreadTurnAgentActivityType")]
+
+
+class ThreadTurnAgentActivity(
+    RootModel[
+        LifecycleThreadTurnAgentActivity
+        | CollaborationThreadTurnAgentActivity
+        | ParticipantThreadTurnAgentActivity
+    ]
+):
+    root: (
+        LifecycleThreadTurnAgentActivity
+        | CollaborationThreadTurnAgentActivity
+        | ParticipantThreadTurnAgentActivity
+    )
+
+
+class AgentThreadTurnMetadataRecord(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    activity: ThreadTurnAgentActivity
+    type: Annotated[Literal["agent"], Field(title="AgentThreadTurnMetadataRecordType")]
+
+
+class CommandThreadTurnMetadataRecord(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    type: Annotated[Literal["command"], Field(title="CommandThreadTurnMetadataRecordType")]
+
+
+class ReasoningThreadTurnMetadataRecord(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    type: Annotated[Literal["reasoning"], Field(title="ReasoningThreadTurnMetadataRecordType")]
+
+
+class CommentaryThreadTurnMetadataRecord(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    type: Annotated[Literal["commentary"], Field(title="CommentaryThreadTurnMetadataRecordType")]
+
+
+class SteerInlineImageThreadTurnMetadataRecord(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    client_id: Annotated[
+        str | None,
+        Field(
+            alias="clientId",
+            description="Original message ID supplied by the client, only at content index zero.",
+        ),
+    ] = None
+    content_index: Annotated[int, Field(alias="contentIndex", ge=0)]
+    type: Annotated[
+        Literal["steerInlineImage"], Field(title="SteerInlineImageThreadTurnMetadataRecordType")
+    ]
+
+
+class AttachmentThreadTurnMetadataRecord(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    path: LegacyAppPathString
+    type: Annotated[Literal["attachment"], Field(title="AttachmentThreadTurnMetadataRecordType")]
+
+
+class GeneratedImageThreadTurnMetadataRecord(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    failure: ImageGenerationFailure | None = None
+    file_id: Annotated[str | None, Field(alias="fileId")] = None
+    has_panorama_prompt: Annotated[bool | None, Field(alias="hasPanoramaPrompt")] = None
+    saved_path: Annotated[LegacyAppPathString | None, Field(alias="savedPath")] = None
+    status: str
+    transparent_background: Annotated[bool | None, Field(alias="transparentBackground")] = None
+    type: Annotated[
+        Literal["generatedImage"], Field(title="GeneratedImageThreadTurnMetadataRecordType")
+    ]
+
+
 class ThreadTurnSearchLink(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -11807,6 +11938,22 @@ class ThreadTokenUsageUpdatedNotification(BaseModel):
     turn_id: Annotated[str, Field(alias="turnId")]
 
 
+class SteerThreadTurnMetadataRecord(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    client_id: Annotated[
+        str | None,
+        Field(
+            alias="clientId",
+            description="Original message ID supplied by the client, only at content index zero.",
+        ),
+    ] = None
+    content_index: Annotated[int, Field(alias="contentIndex", ge=0)]
+    input: UserInput
+    type: Annotated[Literal["steer"], Field(title="SteerThreadTurnMetadataRecordType")]
+
+
 class WebSearchThreadTurnMetadataRecord(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -11823,8 +11970,30 @@ class WebSearchThreadTurnMetadataRecord(BaseModel):
     viewed_url: Annotated[str | None, Field(alias="viewedUrl")] = None
 
 
-class ThreadTurnMetadataRecord(RootModel[WebSearchThreadTurnMetadataRecord]):
-    root: WebSearchThreadTurnMetadataRecord
+class ThreadTurnMetadataRecord(
+    RootModel[
+        AgentThreadTurnMetadataRecord
+        | CommandThreadTurnMetadataRecord
+        | ReasoningThreadTurnMetadataRecord
+        | CommentaryThreadTurnMetadataRecord
+        | SteerThreadTurnMetadataRecord
+        | SteerInlineImageThreadTurnMetadataRecord
+        | AttachmentThreadTurnMetadataRecord
+        | GeneratedImageThreadTurnMetadataRecord
+        | WebSearchThreadTurnMetadataRecord
+    ]
+):
+    root: (
+        AgentThreadTurnMetadataRecord
+        | CommandThreadTurnMetadataRecord
+        | ReasoningThreadTurnMetadataRecord
+        | CommentaryThreadTurnMetadataRecord
+        | SteerThreadTurnMetadataRecord
+        | SteerInlineImageThreadTurnMetadataRecord
+        | AttachmentThreadTurnMetadataRecord
+        | GeneratedImageThreadTurnMetadataRecord
+        | WebSearchThreadTurnMetadataRecord
+    )
 
 
 class ThreadTurnsListParams(BaseModel):

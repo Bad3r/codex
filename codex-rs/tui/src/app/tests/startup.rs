@@ -981,7 +981,7 @@ async fn unattended_modals_survive_unfinished_terminal_input() -> Result<()> {
         assert_eq!(tui.terminal.previous_buffer(), &before);
         assert_eq!(tui.terminal.last_known_cursor_pos, cursor);
         let event = app_event_rx.try_recv()?;
-        let finished = matches!(event, AppEvent::SideReplayFinished(id) if id == thread_id);
+        let finished = matches!(event, AppEvent::ThreadReplayFinished(id) if id == thread_id);
         boxed_future!(app.handle_event(&mut tui, &mut app_server, event)).await?;
         if finished {
             break;
@@ -992,6 +992,27 @@ async fn unattended_modals_survive_unfinished_terminal_input() -> Result<()> {
     assert!(buffer_text(tui.terminal.previous_buffer()).contains("echo hello"));
     assert!(!crossterm::event::poll(std::time::Duration::ZERO)?);
     tui.set_owned_screen(/*owned*/ false)?;
+
+    // A retained editor can already own a different modal when selection changes.
+    let mut previous_view = app.chat_widget.view_id().clone();
+    assert!(app.chat_widget.has_active_modal());
+    let id = ThreadId::new();
+    let destination = app.thread_view_key(id);
+    let mut widget = super::view_routing_tests::widget(&app, &mut tui);
+    widget.handle_thread_session(test_thread_session(id, test_path_buf("/tmp/project")));
+    let request = exec_approval_request(id, "new-turn", "new-call", /*approval_id*/ None);
+    let ledger = &mut app.threads.pending_app_server_requests;
+    ledger.note_server_request(&request);
+    widget.handle_server_request(request.clone(), /*replay_kind*/ None);
+    app.insert_attached_widget(destination, widget);
+    assert!(app.thread_views.switch(destination).is_some());
+    app.startup_protected_input_boundary = false;
+    crossterm::event::buffer_input(b"y")?;
+    app.protect_new_view_input(&mut previous_view, &mut tui, &app_event_rx)?;
+    assert!(app.chat_widget.has_active_modal());
+    assert!(!crossterm::event::poll(std::time::Duration::ZERO)?);
+    let ledger = &app.threads.pending_app_server_requests;
+    assert!(ledger.contains_server_request(&request));
 
     // Overview can open before the first real input, and survives a server reconnect.
     let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
@@ -1922,6 +1943,7 @@ fn stale_startup_thread_started_removes_local_routing_state() -> Result<()> {
             );
             assert_eq!(app.threads.agent_navigation.get(&stale_thread_id), None);
             assert_eq!(app.active_thread_id(), Some(primary_thread_id));
+            app.bind_test_backend(app_server.backend_id());
             let mut backends =
                 crate::app::backend_sessions::BackendSessions::from_initial(app_server, Vec::new());
             app.release_abandoned_startup(&mut backends).await;
@@ -2217,7 +2239,7 @@ async fn check_provider_resume_retries(reopen_via: ProviderResumeRoute) -> Resul
             Box::pin(app.select_agents_overview_thread(&mut tui, &mut server, other_id)).await?;
             assert_eq!(app.chat_widget.thread_id(), Some(other_id));
             assert!(
-                app.agents_overview.input_states[&thread_id]
+                app.threads.input_states[&app.thread_view_key(thread_id)]
                     .provider_error
                     .is_some()
             );

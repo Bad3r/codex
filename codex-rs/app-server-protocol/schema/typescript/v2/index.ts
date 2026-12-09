@@ -659,8 +659,13 @@ export type { ThreadStatusChangedNotification } from "./ThreadStatusChangedNotif
 export type { ThreadTimelineEntry } from "./ThreadTimelineEntry";
 export type { ThreadTokenUsage } from "./ThreadTokenUsage";
 export type { ThreadTokenUsageUpdatedNotification } from "./ThreadTokenUsageUpdatedNotification";
+export type { ThreadTurnAgentActivity } from "./ThreadTurnAgentActivity";
+export type { ThreadTurnMetadataAgent } from "./ThreadTurnMetadataAgent";
+export type { ThreadTurnMetadataAttachment } from "./ThreadTurnMetadataAttachment";
+export type { ThreadTurnMetadataGeneratedImage } from "./ThreadTurnMetadataGeneratedImage";
 export type { ThreadTurnMetadataPage } from "./ThreadTurnMetadataPage";
 export type { ThreadTurnMetadataRecord } from "./ThreadTurnMetadataRecord";
+export type { ThreadTurnMetadataSteer } from "./ThreadTurnMetadataSteer";
 export type { ThreadTurnMetadataWebSearch } from "./ThreadTurnMetadataWebSearch";
 export type { ThreadTurnSearchLink } from "./ThreadTurnSearchLink";
 export type { ThreadTurnsListParams } from "./ThreadTurnsListParams";

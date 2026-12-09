@@ -171,7 +171,7 @@ pub enum Feature {
     CodeModeHostOutputTruncation,
     /// Establish the code-mode host connection during session startup.
     CodeModePrewarm,
-    /// Warm persisted thread history before the first generation on cold resume.
+    /// Use a base warm-up on cold resume after history restoration.
     RestoredHistoryPrewarm,
     /// Terminate active code mode cells when their turn is interrupted.
     CodeModeInterrupt,
@@ -542,6 +542,8 @@ pub enum Feature {
     TuiDots,
     /// Add current-time reminders to model-visible context.
     CurrentTimeReminder,
+    /// Make the current-time tool discoverable on demand in Code Mode.
+    DeferCurrentTimeTool,
     /// Use UTC for the date in model-visible environment context.
     UtcEnvironmentDate,
     /// Report failed clock reads to the model without failing the turn.
@@ -2569,6 +2571,12 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::CurrentTimeReminder,
         key: "current_time_reminder",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::DeferCurrentTimeTool,
+        key: "defer_current_time_tool",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
     },

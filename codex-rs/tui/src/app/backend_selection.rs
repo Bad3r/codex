@@ -3,6 +3,7 @@
 use super::backend_sessions::BackendSessions;
 use super::backend_sessions::SessionSlot;
 use super::cloud_switch_wait::ClipboardHandoff;
+use super::cloud_switch_wait::finish_cloud_handoff;
 use super::cloud_switch_wait::finish_failed_cloud_switch;
 use super::cloud_switch_wait::wait_for_cloud_switch;
 use super::resume_preparation::ResumeSource;
@@ -143,6 +144,11 @@ impl App {
             &mut fresh_draft,
         ))
         .await;
+        // A config reload can fail between waits. Keep late Enter off the source too.
+        if self.chat_widget.take_cloud_handoff_confirmation().is_some() && result.is_err() {
+            let events = tui.event_stream();
+            let _ = finish_failed_cloud_switch(self, tui, events).await;
+        }
         if let Some(draft) = fresh_draft {
             let opened_new_session = self.current_displayed_thread_id() != previous_thread;
             draft
@@ -243,6 +249,7 @@ impl App {
         } else {
             ClipboardHandoff::ContinueEditing
         };
+        let enabled_at_startup = self.chat_widget.statusline_feature_enabled;
         let context = self.backend_preference_context.clone();
         let local_settings = self.local_settings.clone();
         let handle = destination.request_handle();
@@ -257,10 +264,15 @@ impl App {
                 }
                 None => None,
             };
-            let bootstrap = destination
+            let mut bootstrap = destination
                 .bootstrap_for_new_thread(&settings.config)
                 .await
                 .map_err(|error| format!("Failed to prepare the new conversation: {error}"))?;
+            if switching_backend {
+                bootstrap
+                    .check_managed_statusline(destination, enabled_at_startup)
+                    .await;
+            }
             Ok::<_, String>((bootstrap, saved_environment))
         };
         let Some((bootstrap, saved_environment)) = if responsive_cloud_switch {
@@ -376,7 +388,9 @@ impl App {
         if responsive_cloud_switch {
             draft = Some(self.chat_widget.composer_draft_snapshot());
         }
+        let confirmation = self.chat_widget.take_cloud_handoff_confirmation();
         let destination_thread = started.session.thread_id;
+        let target = owner.thread(destination_thread);
         let prepare = async {
             self.claim_started_thread(destination, destination_thread)
                 .await?;
@@ -414,7 +428,7 @@ impl App {
             .await;
         }
         let destination = backends.session_at_mut(slot);
-        self.adopt_fresh_session(
+        let adopted = crate::boxed_future!(self.adopt_fresh_session(
             tui,
             destination,
             PreparedFreshSession {
@@ -430,7 +444,7 @@ impl App {
             },
             /*initial_user_message*/ None,
             name,
-        )
+        ))
         .await;
         if let Some(source) = cloud_draft
             && source.backend_id == destination.backend_id()
@@ -454,6 +468,14 @@ impl App {
         if let Some(draft) = draft {
             if responsive_cloud_switch {
                 self.chat_widget.restore_cloud_switch_draft(draft);
+                if !adopted || self.thread_views.current_key() != Some(target) {
+                    let events = tui.event_stream();
+                    let _ = finish_failed_cloud_switch(self, tui, events).await;
+                    return Ok(());
+                }
+                if let Some(confirmed) = confirmation {
+                    self.chat_widget.confirm_cloud_draft(confirmed);
+                }
             } else {
                 self.chat_widget.restore_startup_draft(draft);
             }
@@ -573,6 +595,9 @@ impl App {
                 )),
             }
         }
+        if responsive_cloud_switch && switching_backend {
+            finish_cloud_handoff(self, tui, target).await;
+        }
         tui.frame_requester().schedule_frame();
         Ok(())
     }
@@ -641,7 +666,7 @@ impl App {
         let destination = backends.session_at_mut(destination_slot);
         self.save_active_thread_state().await;
         if bootstrap.is_some() {
-            if self.thread_views.current().parked.is_some()
+            if (self.thread_views.current().parked.is_some() || self.retains_current_side())
                 && self.reset_thread_event_state_for(Some(key)).await
             {
                 // The destination bootstrap updates widget-local account and connection settings.
@@ -684,6 +709,8 @@ impl App {
             return;
         };
         self.bind_backend_workspace(destination, cwd);
+        self.chat_widget.statusline_blocked_by_policy =
+            bootstrap.required_statusline_enabled == Some(false);
         self.model_catalog = Arc::new(
             ModelCatalog::new(bootstrap.available_models, bootstrap.catalog_provider)
                 .for_backend(destination.backend_id(), &mut self.provider_writes)
@@ -729,9 +756,9 @@ impl App {
             // Release the serial worker before navigation, retaining matches for a failed open.
             if let Ok(mut state) = self.agents_overview.view_state.lock()
                 && let Some(search) = &mut state.history
-                && search.loading
             {
                 search.task = None;
+                search.starts.clear();
                 search.scan_id = uuid::Uuid::new_v4();
                 search.loading = false;
             }
@@ -774,6 +801,7 @@ impl App {
             };
             let destination = backends.session_at_mut(destination_slot);
             self.cancel_cloud_inventory_refresh(destination).await;
+            let enabled_at_startup = self.chat_widget.statusline_feature_enabled;
             let warm = match self
                 .prepare_loaded_root(tui, destination, key, &settings, /*picker*/ true)
                 .await
@@ -801,10 +829,14 @@ impl App {
                 self.bind_backend_workspace(destination, self.config.cwd.to_path_buf());
                 return Ok(AppRunControl::Continue);
             }
-            let bootstrap = match self
-                .wait_for_opening_task(tui, destination.bootstrap(&settings.config))
-                .await
-            {
+            let prepare = async {
+                let mut bootstrap = destination.bootstrap(&settings.config).await?;
+                bootstrap
+                    .check_managed_statusline(destination, enabled_at_startup)
+                    .await;
+                Ok::<_, color_eyre::Report>(bootstrap)
+            };
+            let bootstrap = match self.wait_for_opening_task(tui, prepare).await {
                 Ok(bootstrap) => bootstrap,
                 Err(error) => {
                     let message = format!("Failed to prepare the conversation: {error}");

@@ -32,7 +32,7 @@ impl ChatWidget {
 
     /// Reconcile this task with retained account state before sending its initial or queued prompt.
     pub(crate) fn schedule_backend_banner_fallback(&mut self, thread_id: ThreadId) -> bool {
-        if !self.should_prefetch_rate_limits()
+        if self.rate_limit_source() != Some(RateLimitSource::Account)
             || (self.current_model() != crate::model_catalog::LUNA_RESERVE_MODEL
                 && self.backend_banner_fallback().is_none())
         {
@@ -107,7 +107,10 @@ impl ChatWidget {
     }
 
     pub(crate) fn custom_statusline_enabled(&self) -> bool {
+        // Provider reads use the displayed thread's MCP connection, which native Cloud lacks.
         self.statusline_feature_enabled
+            && !self.statusline_blocked_by_policy
+            && self.thread_params_mode != crate::ThreadParamsMode::Cloud
     }
 
     fn on_session_configured_with_display_and_fork_parent_title(
@@ -133,9 +136,15 @@ impl ChatWidget {
             history_metadata.entry_count,
         );
         self.set_skills(/*skills*/ None);
+        self.set_cloud_account_skills(Vec::new());
         self.session_network_proxy = session.network_proxy.clone();
         let previous_thread_id = self.thread_id;
         let needs_catalog_check = self.daybreak_refresh_pending;
+        if self.provider_usage_changed(Some(&session)) {
+            self.rate_limit_snapshots_by_limit_id.clear();
+            self.provider_usage_unavailable_for = None;
+            self.usage_notice_state.spend_notice = None;
+        }
         if previous_thread_id != Some(session.thread_id) || self.cloud_picker_selection.is_some() {
             self.dismiss_stale_model_picker();
         }
@@ -480,9 +489,9 @@ impl ChatWidget {
     }
 
     /// Show a provisional or manually chosen name before its server notification arrives.
-    pub(crate) fn display_thread_name(&mut self, thread_id: ThreadId, name: String) {
-        if self.thread_id == Some(thread_id) {
-            self.thread_name = Some(name);
+    pub(crate) fn display_thread_name(&mut self, id: ThreadId, name: impl Into<Option<String>>) {
+        if self.thread_id == Some(id) {
+            self.thread_name = name.into();
             self.refresh_status_surfaces();
             self.request_redraw();
         }

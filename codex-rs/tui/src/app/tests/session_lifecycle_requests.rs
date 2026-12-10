@@ -132,7 +132,7 @@ async fn late_startup_skills_do_not_overwrite_a_notification_refresh() -> Result
 }
 
 #[tokio::test]
-async fn cloud_skips_skills_refresh_and_ignores_stale_local_result() -> Result<()> {
+async fn cloud_refreshes_account_skills_without_a_skills_list_rpc() -> Result<()> {
     use futures::FutureExt;
 
     let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
@@ -164,7 +164,47 @@ async fn cloud_skips_skills_refresh_and_ignores_stale_local_result() -> Result<(
             .now_or_never()
             .expect("Cloud should not wait for a skills response")?;
     }
-    assert!(events.is_empty());
+    let result = events
+        .recv()
+        .await
+        .expect("background account skill result");
+    let AppEvent::CloudAccountSkillsLoaded {
+        backend,
+        request_id,
+        ..
+    } = &result
+    else {
+        panic!("expected a Cloud account skill result");
+    };
+    let backend = *backend;
+    let request_id = *request_id;
+    assert_eq!(backend, server.backend_id());
+    app.handle_event(&mut tui, &mut server, AppEvent::RefreshCloudSkillPicker)
+        .await?;
+    assert_eq!(
+        app.chat_widget.pending_cloud_skills_refresh,
+        Some(request_id)
+    );
+    app.handle_event(
+        &mut tui,
+        &mut server,
+        AppEvent::CloudAccountSkillsLoaded {
+            backend,
+            request_id: uuid::Uuid::new_v4(),
+            result: Ok(None),
+        },
+    )
+    .await?;
+    assert_eq!(
+        app.chat_widget.pending_cloud_skills_refresh,
+        Some(request_id)
+    );
+
+    app.handle_event(&mut tui, &mut server, result).await?;
+    assert_eq!(app.chat_widget.pending_cloud_skills_refresh, None);
+    app.handle_event(&mut tui, &mut server, AppEvent::RefreshCloudSkillPicker)
+        .await?;
+    assert!(app.chat_widget.pending_cloud_skills_refresh.is_some());
     assert!(commands.try_recv().is_err());
     Ok(())
 }
@@ -4364,6 +4404,8 @@ pub(super) enum HistoryCapabilities {
     ThreadStartDuringLegacyShutdown,
     ConfigReadUnsupported(i64),
     ConfigReadFails,
+    LegacyRateLimits,
+    LegacyRateLimitsIgnoresThreadId,
     SuperBindingsUnsupported,
 }
 
@@ -4514,6 +4556,9 @@ pub(super) async fn start_recording_app_server_with_realtime_speech(
                 }
             };
             let Some(frame) = frame else { break };
+            if matches!(frame, Ok(Message::Close(_))) {
+                break;
+            }
             // The client can close with requests or notifications pending during shutdown.
             if frame.as_ref().is_err_and(is_recording_client_disconnect) {
                 break;
@@ -4624,6 +4669,46 @@ pub(super) async fn start_recording_app_server_with_realtime_speech(
                                 message: "saved history unavailable".to_string(),
                             },
                         })
+                    } else if matches!(
+                        history_capabilities,
+                        HistoryCapabilities::LegacyRateLimits
+                            | HistoryCapabilities::LegacyRateLimitsIgnoresThreadId
+                    ) && request.method == "account/rateLimits/read"
+                    {
+                        if history_capabilities == HistoryCapabilities::LegacyRateLimits
+                            && params.is_some_and(serde_json::Value::is_object)
+                        {
+                            JSONRPCMessage::Error(JSONRPCError {
+                                id: request_id,
+                                error: JSONRPCErrorError {
+                                    code: -32600,
+                                    message: "Invalid request: invalid type: map, expected unit"
+                                        .into(),
+                                    data: None,
+                                },
+                            })
+                        } else {
+                            // Older ChatGPT responses can omit accountId and still include USD spend.
+                            let unit =
+                                if history_capabilities == HistoryCapabilities::LegacyRateLimits {
+                                    "credit"
+                                } else {
+                                    "usd"
+                                };
+                            let snapshot = serde_json::from_value(serde_json::json!({
+                                "limitId": "codex", "planType": "business",
+                                "individualLimit": {
+                                    "unit": unit, "used": "32", "limit": "100",
+                                    "remainingPercent": 68, "resetsAt": 2000000000
+                                }
+                            }))?;
+                            JSONRPCMessage::Response(JSONRPCResponse {
+                                id: request_id,
+                                result: serde_json::to_value(
+                                    super::rate_limits::account_rate_limits_response(snapshot),
+                                )?,
+                            })
+                        }
                     } else if let HistoryCapabilities::ConfigReadUnsupported(code) =
                         history_capabilities
                         && request.method == "config/read"
@@ -7232,6 +7317,7 @@ async fn older_pagination_reconciles_review_prompts_across_page_boundaries() -> 
             request_id,
             params: ThreadItemsListParams {
                 thread_id: thread_id.to_string(),
+                defer_images: false,
                 turn_id: None,
                 cursor: Some(ThreadItemsListCursor::Opaque(cursor.clone())),
                 limit: Some(crate::app_server_session::HISTORY_ITEM_PAGE_LIMIT),

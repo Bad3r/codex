@@ -907,6 +907,9 @@
             "catalog_apps_instructions": {
               "type": "boolean"
             },
+            "chatgpt_account_switching": {
+              "type": "boolean"
+            },
             "chronicle": {
               "type": "boolean"
             },
@@ -1168,6 +1171,9 @@
             "hooks": {
               "type": "boolean"
             },
+            "host_skills_read": {
+              "type": "boolean"
+            },
             "image_detail_original": {
               "type": "boolean"
             },
@@ -1312,6 +1318,9 @@
             "output_token_replay": {
               "type": "boolean"
             },
+            "pathless_host_skills": {
+              "type": "boolean"
+            },
             "per_environment_context": {
               "type": "boolean"
             },
@@ -1343,6 +1352,9 @@
               "type": "boolean"
             },
             "prefer_mxc": {
+              "type": "boolean"
+            },
+            "prefer_search_mcp": {
               "type": "boolean"
             },
             "prevent_idle_sleep": {
@@ -2192,6 +2204,14 @@
                 "name": "Authorization",
                 "scheme": "Bearer"
               }
+            },
+            "openai_delivery": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/OpenAiDelivery"
+                }
+              ],
+              "description": "Custom header for the model provider's selected credential when the gateway uses Authorization."
             }
           },
           "required": [
@@ -2280,6 +2300,14 @@
         "device_authorization_url": {
           "description": "Optional device endpoint used when the terminal cannot open a browser for gateway sign-in.",
           "type": "string"
+        },
+        "openai_delivery": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/OpenAiDelivery"
+            }
+          ],
+          "description": "Custom header for the model provider's selected credential when the gateway uses Authorization."
         },
         "redirect_port": {
           "format": "uint16",
@@ -4235,6 +4263,30 @@
         }
       ]
     },
+    "OpenAiDelivery": {
+      "description": "How to forward the model provider's selected credential to the gateway.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
+                "header"
+              ],
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "OrchestratorToml": {
       "additionalProperties": false,
       "description": "Orchestrator-owned feature settings.",
@@ -5313,6 +5365,15 @@
       },
       "type": "object"
     },
+    "SkillCatalogLayout": {
+      "description": "How skills are presented in the model-visible catalog.",
+      "enum": [
+        "legacy",
+        "descriptions",
+        "descriptions_and_names"
+      ],
+      "type": "string"
+    },
     "SkillConfig": {
       "additionalProperties": false,
       "properties": {
@@ -5342,6 +5403,14 @@
       "properties": {
         "bundled": {
           "$ref": "#/definitions/BundledSkillsConfig"
+        },
+        "catalog_layout": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SkillCatalogLayout"
+            }
+          ],
+          "description": "Override the model's skills catalog layout. Defaults to legacy if neither specifies a layout."
         },
         "config": {
           "items": {
@@ -8520,6 +8589,9 @@
         "catalog_apps_instructions": {
           "type": "boolean"
         },
+        "chatgpt_account_switching": {
+          "type": "boolean"
+        },
         "chronicle": {
           "type": "boolean"
         },
@@ -8781,6 +8853,9 @@
         "hooks": {
           "type": "boolean"
         },
+        "host_skills_read": {
+          "type": "boolean"
+        },
         "image_detail_original": {
           "type": "boolean"
         },
@@ -8925,6 +9000,9 @@
         "output_token_replay": {
           "type": "boolean"
         },
+        "pathless_host_skills": {
+          "type": "boolean"
+        },
         "per_environment_context": {
           "type": "boolean"
         },
@@ -8956,6 +9034,9 @@
           "type": "boolean"
         },
         "prefer_mxc": {
+          "type": "boolean"
+        },
+        "prefer_search_mcp": {
           "type": "boolean"
         },
         "prevent_idle_sleep": {

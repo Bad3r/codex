@@ -88,6 +88,7 @@ use codex_features::RuntimeAuthMode;
 use codex_features::SleepToolMode;
 use codex_features::TokenBudgetConfigToml;
 use codex_git_utils::resolve_root_git_project_for_trust;
+use codex_guardian_context::ElasticBudgetConfig;
 use codex_http_client::HttpClientFactory;
 use codex_http_client::OutboundProxyPolicy;
 use codex_login::AuthManagerConfig;
@@ -132,6 +133,7 @@ use codex_protocol::models::BaseInstructionsProvenance;
 use codex_protocol::models::PermissionProfile;
 pub use codex_protocol::models::PermissionProfileSnapshot;
 use codex_protocol::models::ProfileWorkspaceRoot;
+use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelsResponse;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::permissions::DenyReadValidator;
@@ -813,6 +815,8 @@ pub struct Config {
 
     /// Optional token budget override for the available-skills catalog.
     pub skill_max_context_tokens: Option<NonZeroUsize>,
+    /// Explicit override for the model's skills catalog layout.
+    pub skill_catalog_layout: Option<codex_config::SkillCatalogLayout>,
 
     /// Whether cloud skills are discovered and exposed to the model.
     pub cloud_skill_enabled: bool,
@@ -1804,6 +1808,13 @@ impl Config {
         }
     }
 
+    /// Host-selected Guardian providers use classifier defaults and skip local budget overrides.
+    pub fn guardian_async_context_budgeting(&self) -> Option<&ElasticBudgetConfig> {
+        self.guardian_async_elastic_budget
+            .as_ref()
+            .filter(|_| self.guardian_model_provider.is_none())
+    }
+
     /// Resolves recorder limits from the Sync Elastic retained-instruction entry budget.
     pub(crate) fn guardian_retention_policy(
         &self,
@@ -2017,6 +2028,13 @@ impl Config {
         } else {
             factory
         }
+    }
+
+    pub(crate) fn uses_grouped_skill_catalog(&self, model: &ModelInfo) -> bool {
+        self.skill_catalog_layout
+            .or(model.skill_catalog_layout)
+            .unwrap_or_default()
+            .is_grouped()
     }
 
     /// Build the plugin-manager input from the effective config.
@@ -2374,6 +2392,24 @@ pub fn resolve_profile_v2_config_path(
 pub struct ConfigTomlLoadResult {
     pub config_toml: ConfigToml,
     pub config_layer_stack: ConfigLayerStack,
+}
+
+// Only a real override should prevent policy discovery from following the signed-in account.
+fn configured_chatgpt_base_url<'a>(
+    config: &'a ConfigToml,
+    layers: &'a ConfigLayerStack,
+) -> Option<&'a str> {
+    if let Some(required) = &layers.requirements().chatgpt_base_url {
+        return Some(&required.value);
+    }
+    let url = config.chatgpt_base_url.as_deref()?;
+    let source = layers
+        .layers_high_to_low()
+        .find(|layer| layer.config.get("chatgpt_base_url").is_some());
+    match source.map(|layer| &layer.name) {
+        Some(ConfigLayerSource::PackagedDefaults { .. }) => None,
+        _ => Some(url),
+    }
 }
 
 /// Loads the partially merged config together with the layer stack used to
@@ -3634,15 +3670,7 @@ impl Config {
             config_layer_stack.requirements(),
             &mut startup_warnings,
         );
-        // Packaged defaults supply a URL even when no override was configured.
-        let chatgpt_base_url_is_explicit =
-            config_layer_stack.requirements().chatgpt_base_url.is_some()
-                || cfg.chatgpt_base_url.is_some() && config_layer_stack
-                    .layers_high_to_low()
-                    .find(|layer| layer.config.get("chatgpt_base_url").is_some())
-                    .is_none_or(|layer| {
-                        !matches!(layer.name, ConfigLayerSource::PackagedDefaults { .. })
-                    });
+        let chatgpt_base_url_is_explicit = configured_chatgpt_base_url(&cfg, &config_layer_stack).is_some();
         // Destructure every field to ensure ConfigRequirements additions are
         // either applied above or handled while constructing the final Config.
         let ConfigRequirements {
@@ -4535,6 +4563,7 @@ impl Config {
             .as_ref()
             .and_then(|skills| skills.include_instructions)
             .unwrap_or(true);
+        let skill_catalog_layout = cfg.skills.as_ref().and_then(|skills| skills.catalog_layout);
         let skill_max_context_tokens = cfg
             .skills
             .as_ref()
@@ -4905,6 +4934,7 @@ impl Config {
             include_collaboration_mode_instructions,
             include_skill_instructions,
             skill_max_context_tokens,
+            skill_catalog_layout,
             cloud_skill_enabled,
             orchestrator_mcp_enabled,
             include_environment_context,

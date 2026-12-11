@@ -8,7 +8,10 @@ mod auth;
 mod cloud_project;
 mod events;
 mod idle;
+mod model_defaults;
 mod parked;
+mod preview;
+pub(crate) use preview::read_preview;
 mod requests;
 pub(crate) use requests::list_turns;
 pub(crate) use requests::use_paginated_history;
@@ -525,6 +528,7 @@ fn start_worker(
     plugins: CloudPluginCatalog,
     account: protocol::GetAccountResponse,
     title_client: Option<CloudTitleClient>,
+    user_config_files: Vec<std::path::PathBuf>,
 ) -> AppServerClient {
     let login = Arc::clone(&plugins.login);
     let (app_client, commands, output) = CloudClient::channel_with_native(
@@ -537,6 +541,7 @@ fn start_worker(
     let mut requests = requests::Requests {
         client: Arc::clone(&client),
         account,
+        user_config_files,
         loaded: None,
         warned_partial_history: None,
     };

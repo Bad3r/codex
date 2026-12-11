@@ -649,16 +649,6 @@ impl App {
         if !cloud && config.model.is_some() {
             model = config.model.clone();
         }
-        let mut source_overrides = harness_overrides.clone();
-        source_overrides.cwd = None;
-        app_server.worktree_source_config_builder = Some(Box::new(
-            crate::legacy_core::config::ConfigBuilder::default()
-                .codex_home(config.codex_home.to_path_buf())
-                .cli_overrides(cli_kv_overrides.clone())
-                .harness_overrides(source_overrides)
-                .loader_overrides(loader_overrides.clone())
-                .cloud_config_bundle(cloud_config_bundle.clone()),
-        ));
         let dynamic_tool_status_updates = tokio::sync::broadcast::channel(/*capacity*/ 64).0;
         let initial_generation = uuid::Uuid::new_v4();
         if matches!(
@@ -670,6 +660,14 @@ impl App {
         ) && let Err(error) = app_server
             .start_dynamic_tool_mcp(
                 config.clone(),
+                crate::worktree_startup::WorktreeSourceConfig {
+                    cli_overrides: cli_kv_overrides.clone(),
+                    options: codex_config::ConfigLoadOptions {
+                        loader_overrides: loader_overrides.clone(),
+                        cloud_config_bundle: cloud_config_bundle.clone(),
+                        ..Default::default()
+                    },
+                },
                 local_settings.workspace_enabled(&config),
                 saved_openings
                     .tx
@@ -1833,6 +1831,8 @@ See the Codex keymap documentation for supported actions and examples."
                         };
                         // A modal deferred behind a snapshot reset still needs its first frame
                         // and protected-input drain when replay completes.
+                        // The discard confirmation needs a first frame even over Command Center.
+                        let confirm_exit = matches!(event, AppEvent::ExitFromReconnect);
                         let had_visible_modal = app.chat_widget.has_active_modal()
                             && !app.awaiting_side_replay(tui);
                         match Box::pin(app.handle_event(tui, backends.session_at_mut(event_session), event)).await {
@@ -1840,7 +1840,7 @@ See the Codex keymap documentation for supported actions and examples."
                                 if is_initial_session_header {
                                     waiting_for_initial_session_header = false;
                                 }
-                                if !had_visible_modal
+                                if (!had_visible_modal || confirm_exit)
                                     && app.chat_widget.has_active_modal()
                                     && let Err(err) = app.render_startup_frame(tui, &app_event_rx)
                                 {
@@ -2016,13 +2016,8 @@ See the Codex keymap documentation for supported actions and examples."
                                         app.chat_widget.restore_user_message_to_composer(message);
                                     }
                                 }
-                                app.reconnect.failed = true;
-                                let can_retry = app.can_retry_reconnect();
-                                app.chat_widget.reconnect_failed(can_retry);
+                                app.reconnect_failed();
                                 app.chat_widget.add_error_message(error.to_string());
-                                if let Ok(mut state) = app.agents_overview.view_state.lock() {
-                                    state.connection_notice = Some(app.offline_overview_notice());
-                                }
                             }
                         }
                         AppRunControl::Continue

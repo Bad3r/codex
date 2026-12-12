@@ -14,6 +14,7 @@ git config --global advice.detachedHead false
 
 export FAKE=$work/fake FORK_REPO=fork/codex UPSTREAM_REPO=up/codex
 export FORK_URL=$work/fork.git UPSTREAM_URL=$work/upstream.git
+export CUT_RELEASE_RETRY_DELAY=0
 unset GITHUB_OUTPUT GITHUB_STEP_SUMMARY PUSH_TOKEN
 mkdir -p "$FAKE/releases" "$work/bin"
 cat >"$work/bin/gh" <<'GH'
@@ -22,6 +23,11 @@ missing() {
   echo "gh: Not Found (HTTP 404)" >&2
   exit 1
 }
+if [[ $1 == api && -e $FAKE/outage-once ]]; then
+  rm "$FAKE/outage-once"
+  echo "gh: Server Error (HTTP 502)" >&2
+  exit 1
+fi
 if [[ $1 == api && -e $FAKE/outage ]]; then
   echo "gh: Gateway Timeout (HTTP 504)" >&2
   exit 1
@@ -136,6 +142,10 @@ prepare none "is released as patched-v0.1.0-r1"
 touch "$FAKE/outage"
 prepare fail "looking up the release of rust-v9.0.0-alpha.1"
 rm "$FAKE/outage"
+
+# A transient server error is retried.
+touch "$FAKE/outage-once"
+prepare none "retrying the release lookup of rust-v9.0.0-alpha.1"
 
 echo 'true # changed' >"$dev/.github/fork/check.sh"
 git -C "$dev" commit --quiet -am "fork: tooling change"

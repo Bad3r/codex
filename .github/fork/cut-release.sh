@@ -48,13 +48,21 @@ git_commit_env() {
 }
 
 # Sets `reply` to a jq expression over the published release of a tag. Fails
-# when the tag has none; any other API error ends the run.
+# when the tag has none. A server error is retried, since the API returns
+# transient 5xx responses; any other API error ends the run.
 release_query() {
-  if reply=$(gh api "repos/$1/releases/tags/$2" --jq "$3" 2>&1); then
-    return 0
-  elif [[ $reply == *'(HTTP 404)'* ]]; then
-    return 1
-  fi
+  local attempt
+  for attempt in 1 2 3; do
+    if reply=$(gh api "repos/$1/releases/tags/$2" --jq "$3" 2>&1); then
+      return 0
+    elif [[ $reply == *'(HTTP 404)'* ]]; then
+      return 1
+    elif [[ $reply != *'(HTTP 5'[0-9][0-9]')'* ]] || ((attempt == 3)); then
+      break
+    fi
+    note "retrying the release lookup of $2 in $1 after: ${reply##*$'\n'}"
+    sleep "${CUT_RELEASE_RETRY_DELAY:-20}"
+  done
   die "looking up the release of $2 in $1: $reply"
 }
 

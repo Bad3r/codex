@@ -105,13 +105,17 @@ jobs:
           sparse-checkout: .github/fork
 
       - name: Prepare the candidate
+        id: cut
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           echo "## Patched release" >>"$GITHUB_STEP_SUMMARY"
           .github/fork/cut-release.sh prepare "$RUNNER_TEMP/candidate"
 
+      # A release published by hand after the gate ran leaves this prepare
+      # nothing to publish and no candidate directory.
       - name: Publish
+        if: steps.cut.outputs.decision == 'release' || steps.cut.outputs.decision == 'release-only'
         env:
           GH_TOKEN: ${{ github.token }}
           PUSH_TOKEN: ${{ secrets.FORK_SYNC_TOKEN }}

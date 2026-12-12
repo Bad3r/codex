@@ -803,7 +803,7 @@ impl App {
                 thread: root.clone(),
                 thread_id,
                 group,
-                is_current: self.primary_thread_id == Some(thread_id),
+                is_current: self.root_thread_id() == Some(thread_id),
                 has_voice: voice_session == Some(&root.session_id),
             });
         }
@@ -973,7 +973,7 @@ impl App {
         if self.reject_pending_permission_root_switch() {
             return Ok(AppRunControl::Continue);
         }
-        if !is_new_session && self.primary_thread_id != Some(root_thread_id) {
+        if !is_new_session && self.root_thread_id() != Some(root_thread_id) {
             let key = app_server.backend_id().thread(root_thread_id);
             if let Some(control) = self
                 .select_loaded_root(tui, app_server, key, /*from_picker*/ false)
@@ -993,13 +993,12 @@ impl App {
         let mut restored_blank_session = false;
         let mut resumed_mode = None;
         let mut provider_resume_checked = false;
-        if self.primary_thread_id != Some(root_thread_id) || refresh_archive {
+        if self.root_thread_id() != Some(root_thread_id) || refresh_archive {
             let previous_displayed_thread_id = self.current_displayed_thread_id();
             let mut previous_thread_ids =
                 Vec::from_iter(self.threads.thread_event_channels.keys().copied());
             previous_thread_ids.extend(
-                self.threads
-                    .agent_navigation
+                self.agents()
                     .tracked_thread_ids()
                     .into_iter()
                     .filter(|thread_id| {
@@ -1035,8 +1034,7 @@ impl App {
                         previous_pending_requests.push((*thread_id, requests));
                     }
                 } else if self
-                    .threads
-                    .agent_navigation
+                    .agents()
                     .get(thread_id)
                     .is_some_and(|entry| entry.is_running)
                 {
@@ -1455,13 +1453,12 @@ impl App {
         root_thread_id: ThreadId,
     ) {
         self.restore_parked_agents(app_server.backend_id().thread(root_thread_id));
+        let agents = self.threads.agents.get(self.task_root);
         let requests = self
             .threads
             .overview
             .dispatched_requests
-            .extract_if(|id, _| {
-                *id == root_thread_id || self.threads.agent_navigation.get(id).is_some()
-            })
+            .extract_if(|id, _| *id == root_thread_id || agents.get(id).is_some())
             .flat_map(|(_, requests)| requests)
             .collect::<Vec<_>>();
         for request in requests {

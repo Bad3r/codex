@@ -426,6 +426,7 @@ mod turn_lifecycle;
 mod turn_runtime;
 use self::turn_lifecycle::SteerHint;
 use self::turn_lifecycle::TurnLifecycleState;
+pub(crate) use turn_runtime::is_bio_policy_error;
 mod usage;
 mod user_messages;
 mod working_directory;
@@ -555,6 +556,7 @@ pub(crate) enum PendingCloudStatus {
 /// active work, arming the double-press quit shortcut, and requesting shutdown-first exit.
 pub(crate) struct ChatWidget {
     pub(crate) bidi_layout: bool,
+    pub(crate) model_welcome: Option<crate::app::ModelWelcome>,
     pub(crate) empty_state_animation:
         std::cell::RefCell<crate::empty_state_animation::EmptyStateAnimation>,
     /// Saved thread preference. A model that requires Daybreak overrides this for its turns.
@@ -737,6 +739,9 @@ pub(crate) struct ChatWidget {
     #[cfg(test)]
     pet_image_support_override: Option<crate::pets::PetImageSupport>,
     thread_id: Option<ThreadId>,
+    /// Selected Cloud thread before its first session arrives. Keep the configured ID
+    /// empty so startup and queued input continue to wait for server settings.
+    pending_cloud_thread: Option<ThreadId>,
     thread_name: Option<String>,
     thread_rename_block_message: Option<String>,
     active_side_conversation: bool,
@@ -749,7 +754,7 @@ pub(crate) struct ChatWidget {
     read_only_thread: Option<ReadOnlyThread>,
     pub(crate) read_only_history: bool,
     thread_settings_confirmed: bool,
-    confirmed_permissions: Option<Arc<crate::session_state::ConfirmedPermissions>>,
+    pub(crate) confirmed_permissions: Option<Arc<crate::session_state::ConfirmedPermissions>>,
     provider_error: Option<codex_app_server_protocol::ModelProviderError>,
     /// Covers both queued and executing forks so repeated shortcuts cannot queue another one.
     pub(crate) fork_in_progress: bool,
@@ -1974,7 +1979,7 @@ impl ChatWidget {
         T: Into<AppCommand>,
     {
         let op: AppCommand = op.into();
-        if self.rejects_misalignment_policy_op(&op) {
+        if self.cloud_connection_pending() || self.rejects_misalignment_policy_op(&op) {
             return false;
         }
         if self.blocks_direct_input
@@ -2128,7 +2133,7 @@ impl ChatWidget {
     }
 
     pub(crate) fn thread_id(&self) -> Option<ThreadId> {
-        self.thread_id
+        self.thread_id.or(self.pending_cloud_thread)
     }
 
     pub(crate) fn thread_name(&self) -> Option<String> {

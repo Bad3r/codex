@@ -1221,32 +1221,11 @@ impl App {
             )
             && (focused || retained)
             && let Some(channel) = self.threads.thread_event_channels.get(&thread_id)
-            && channel.recovered_cloud_history
         {
             let store = channel.store.lock().await;
-            if store.turns.iter().any(|turn| match &mut notification {
-                ServerNotification::TurnStarted(event) => turn.id == event.turn.id,
-                ServerNotification::TurnCompleted(event) => {
-                    turn.id == event.turn.id
-                        && turn.status != TurnStatus::InProgress
-                        && turn.status == event.turn.status
-                }
-                ServerNotification::ItemCompleted(event) if turn.id == event.turn_id => {
-                    match &mut event.item.payload {
-                        ThreadItemPayload::UserMessage { .. } => {
-                            turn.items.iter().any(|item| item.id() == event.item.id())
-                        }
-                        ThreadItemPayload::AgentMessage { questions, .. }
-                            if turn.status != TurnStatus::InProgress =>
-                        {
-                            *questions = None;
-                            false
-                        }
-                        _ => false,
-                    }
-                }
-                _ => false,
-            }) {
+            if (channel.recovered_cloud_history || store.preloaded)
+                && store.repeats_cloud_history(&mut notification)
+            {
                 return Ok(());
             }
         }
@@ -1292,7 +1271,10 @@ impl App {
         }
         archived_thread::update_archived_thread(self, thread_id, &notification);
         let mut confirmed_profile = None;
-        if let ServerNotification::ThreadSettingsUpdated(notification) = &notification {
+        if let ServerNotification::ThreadSettingsUpdated(notification) = &mut notification {
+            if focused && self.chat_widget.thread_id() == Some(thread_id) {
+                self.reconcile_model_trial(&mut notification.thread_settings);
+            }
             self.apply_thread_settings_to_cached_session(thread_id, &notification.thread_settings)
                 .await;
             if self
@@ -1704,11 +1686,7 @@ impl App {
     // A live blank skips thread/resume, and a subscribed thread may ignore its
     // overrides. A delayed settings notification can also supersede them after attach.
     pub(super) async fn reconcile_local_permissions(&mut self) {
-        if self.app_server_target.uses_remote_workspace()
-            || (self.runtime_permission_profile_override.is_none()
-                && self.runtime_approval_policy_override.is_none()
-                && self.runtime_approvals_reviewer_override.is_none())
-        {
+        if self.app_server_target.uses_remote_workspace() {
             return;
         }
         let thread_view = self.thread_views.current_mut();
@@ -2087,6 +2065,30 @@ impl App {
             .session
             .as_ref()
             .is_some_and(|session| session.collaboration_mode.is_some());
+        let keep_composer = self.chat_widget.cloud_connection_pending();
+        let live = snapshot.events.iter().filter_map(|event| match event {
+            ThreadBufferedEvent::Notification(n) => match n.as_ref() {
+                ServerNotification::TurnStarted(n) => Some(&n.turn),
+                ServerNotification::TurnCompleted(n) => Some(&n.turn),
+                _ => None,
+            },
+            _ => None,
+        });
+        let turns = snapshot.turns.iter().chain(live);
+        if keep_composer {
+            let editor = &mut self.chat_widget;
+            let id = editor.cloud_input_turn();
+            let owner = id.and_then(|id| turns.clone().rfind(|t| t.id == id));
+            // The owner can be interrupted elsewhere, or fall outside the preload.
+            let missing_or_aborted = owner.is_none_or(|t| t.status == TurnStatus::Interrupted);
+            if let Some(id) = id.filter(|_| missing_or_aborted).map(str::to_owned) {
+                editor.record_cloud_interrupt(&id);
+            }
+            if editor.thread_stream_disconnected || editor.needs_question_answer_history() {
+                let ended = owner.is_none_or(|t| t.status != TurnStatus::InProgress);
+                editor.recover_questions(&snapshot.turns, ended);
+            }
+        }
         if let Some(session) = snapshot.session {
             if session.reasoning_effort != Some(ReasoningEffortConfig::Ultra) {
                 self.thread_views
@@ -2120,13 +2122,18 @@ impl App {
             })
             .then(|| snapshot.input_state.take())
             .flatten();
-        self.chat_widget.restore_thread_input_state(
-            snapshot.input_state,
-            ThreadInputStateRestoreMode {
+        if keep_composer {
+            let editor = &mut self.chat_widget;
+            editor.reconcile_cloud_input(&confirmed_message_ids);
+            editor.restore_interrupted_cloud_queue(turns);
+        } else {
+            let mode = ThreadInputStateRestoreMode {
                 preserve_in_flight_turn: true,
-            },
-        );
-        if !snapshot.turns.is_empty() {
+            };
+            self.chat_widget
+                .restore_thread_input_state(snapshot.input_state, mode);
+        }
+        if keep_composer || !snapshot.turns.is_empty() {
             self.thread_views
                 .current_mut()
                 .chat_widget
@@ -2150,7 +2157,7 @@ impl App {
             self.app_event_tx
                 .send(AppEvent::EndInitialHistoryReplayBuffer);
         }
-        let recovered = recovered_input.is_some();
+        let recovered = !keep_composer && recovered_input.is_some();
         if recovered {
             let mode = has_resumed_collaboration_mode
                 .then(|| self.chat_widget.effective_collaboration_mode());

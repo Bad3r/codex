@@ -21,6 +21,7 @@ use super::agents_overview_discovery::is_visible_in_agents_overview;
 use super::agents_overview_view::AgentsOverviewGroup;
 use super::agents_overview_view::AgentsOverviewRow;
 use super::agents_overview_view::AgentsOverviewView;
+use super::agents_overview_view::AgentsOverviewViewState;
 use super::app_server_requests::BufferedServerRequest;
 use super::session_lifecycle::ThreadAttachPresentation;
 use super::*;
@@ -75,6 +76,11 @@ pub(super) struct OverviewThreads {
 }
 
 impl OverviewThreads {
+    pub(super) fn listed(&self, id: ThreadId) -> Option<&Thread> {
+        let row = self.threads.get(&id).and_then(Option::as_ref);
+        row.or_else(|| self.search_matches.get(&id))
+    }
+
     pub(super) fn is_unused_startup(&self, id: ThreadId) -> bool {
         self.unused_startup_thread
             .is_some_and(|(_, startup)| startup == id)
@@ -100,6 +106,7 @@ impl OverviewThreads {
 
 #[derive(Default)]
 pub(super) struct AgentsOverviewState {
+    pub(super) cloud_rows: super::cloud_rows::CloudRows,
     pub(super) workspace: super::conversation_workspace::Workspace,
     pub(super) cloud_previews: super::agents_overview_preload::CloudPreviews,
     pub(super) cloud_open: Option<Box<super::cloud_open::CloudOpen>>,
@@ -135,6 +142,11 @@ pub(super) struct AgentsOverviewState {
 }
 
 impl AgentsOverviewState {
+    pub(super) fn view(&self) -> std::sync::MutexGuard<'_, AgentsOverviewViewState> {
+        let lock = self.view_state.lock();
+        lock.unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(super) fn cloud_refresh_pending(&self, owner: BackendId) -> bool {
         (self.active_refresh_recent && self.active_refresh.is_some_and(|(_, id)| id == owner))
             || self
@@ -501,6 +513,7 @@ impl App {
         let selected = self.selected_backend_id();
         let overview = &mut self.agents_overview;
         overview.cloud_previews.clear();
+        overview.cloud_rows.clear_previews();
         if let Some(opening) = &mut overview.cloud_open {
             opening.preview = None;
         }
@@ -878,6 +891,7 @@ impl App {
 
     pub(super) fn viewing_overview_thread(&self, thread_id: ThreadId) -> bool {
         self.current_displayed_thread_id() == Some(thread_id)
+            && !self.chat_widget.cloud_connection_pending()
             && (!self.thread_unavailable(thread_id) || self.chat_widget.is_read_only_view())
     }
 
@@ -1068,7 +1082,10 @@ impl App {
                 codex_app_server_protocol::ThreadStatus::NotLoaded
             );
             let (prepared, started) = started.unzip();
-            let preserve_explicit_permissions = unloaded || started.is_some();
+            let fresh_start = started
+                .as_ref()
+                .is_some_and(|thread| thread.session.forked_from_id.is_none());
+            let preserve_explicit_permissions = fresh_start;
             let (mut resume_config, mut local_settings) = if let Some(settings) = prepared {
                 settings
             } else if unloaded {
@@ -1142,40 +1159,10 @@ impl App {
             let baseline_reviewer = resume_config.approvals_reviewer;
             let baseline_permissions =
                 RuntimePermissionProfileOverride::from_config(&resume_config);
-            let resume_model_settings = match target_thread.status {
-                codex_app_server_protocol::ThreadStatus::NotLoaded => {
-                    if let Err(error) = self.apply_runtime_policy_overrides(
-                        &mut resume_config,
-                        RuntimePolicyOverrideScope::ExplicitOnly,
-                    ) {
-                        self.add_agents_overview_error(format!("{error:#}"));
-                        return Ok(AppRunControl::Continue);
-                    }
-                    if matches!(self.runtime_approval_policy_override,
-                        Some(RuntimeApprovalPolicyOverride::Explicit(policy))
-                            if policy.to_core() != resume_config.permissions.approval_policy.value())
-                        || self
-                            .runtime_permission_profile_override
-                            .as_ref()
-                            .is_some_and(|profile| {
-                                profile.turn_override
-                                    == RuntimePermissionProfileTurnOverride::LegacySandbox
-                                    && !profile.matches_config(&resume_config)
-                            })
-                    {
-                        self.add_agents_overview_error(
-                            "Cannot resume task without preserving the selected permissions."
-                                .to_string(),
-                        );
-                        return Ok(AppRunControl::Continue);
-                    }
-                    self.resume_model_settings(&resume_config)
-                }
-                codex_app_server_protocol::ThreadStatus::Idle
-                | codex_app_server_protocol::ThreadStatus::Active { .. }
-                | codex_app_server_protocol::ThreadStatus::SystemError => {
-                    crate::app_server_session::ResumeModelSettings::PreserveExistingThread
-                }
+            let resume_model_settings = if unloaded {
+                crate::app_server_session::ResumeModelSettings::Navigate
+            } else {
+                crate::app_server_session::ResumeModelSettings::PreserveExistingThread
             };
             let presentation = if startup_draft.is_some() {
                 ThreadAttachPresentation::FreshWithDraft
@@ -1199,7 +1186,6 @@ impl App {
                     (&resume_config, &local_settings),
                     root_thread_id,
                     resume_model_settings,
-                    self.resume_permission_overrides(&resume_config),
                 ))
                 .await
                 {
@@ -1313,7 +1299,7 @@ impl App {
                     .set_workspace_roots(self.config.permissions.workspace_roots().to_vec());
             }
             self.config = destination_config;
-            if is_new_session {
+            if fresh_start {
                 self.remember_launch_permissions();
             }
             if view.is_interactive() {
@@ -1408,6 +1394,7 @@ impl App {
                 .await;
         }
         if !read_only && !is_new_session && !self.chat_widget.fork_in_progress {
+            self.resume_welcome(app_server, root_thread_id).await;
             self.maybe_prompt_resume_paused_goal_after_resume(app_server, root_thread_id)
                 .await;
         }
@@ -1589,7 +1576,7 @@ impl App {
                     &self.environment_manager,
                     &defaults,
                 );
-                Some(defaults.config)
+                Some(defaults)
             }
             Ok(None) => None,
             Err(error) => {
@@ -1606,7 +1593,8 @@ impl App {
             self.add_agents_overview_error(format!("{error:#}"));
             return None;
         }
-        let choices = self.new_session_execution(&mut config, app_server, defaults.as_ref());
+        let choices =
+            self.new_session_execution(&mut config, app_server, &local_settings, defaults.as_ref());
         Some((config, local_settings, remote_cwd, choices))
     }
 

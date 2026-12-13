@@ -157,6 +157,7 @@ impl App {
         };
         for (&key, parked) in &self.threads.parked_stores {
             if key == destination
+                || self.agents_overview.cloud_rows.contains(key)
                 || key.backend_id != owner
                 || self.thread_views.current_key() == Some(key)
                 || self
@@ -438,6 +439,14 @@ impl App {
                 notification,
                 ServerNotification::ThreadArchived(_) | ServerNotification::ThreadDeleted(_)
             );
+        let mut live = std::borrow::Cow::Borrowed(notification);
+        if affects_stream && let Some(parked) = self.threads.parked_stores.get(&key) {
+            let store = parked.store.lock().await;
+            if store.preloaded && store.repeats_cloud_history(live.to_mut()) {
+                return;
+            }
+        }
+        let notification = live.as_ref();
         let receives = affects_stream
             && self
                 .threads
@@ -474,7 +483,7 @@ impl App {
         {
             self.invalidate_parked_view(key);
         } else {
-            self.handle_background_notification(key, notification.clone());
+            self.handle_background_notification(key, live.into_owned());
         }
     }
 }

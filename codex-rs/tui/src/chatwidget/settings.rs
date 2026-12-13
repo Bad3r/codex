@@ -302,6 +302,13 @@ impl ChatWidget {
         self.plugin_install_apps_needing_auth.clear();
         self.bottom_pane
             .dismiss_view_by_id(super::plugins::PLUGINS_SELECTION_VIEW_ID);
+        if self
+            .bottom_pane
+            .dismiss_view_by_id(super::plugins::PLUGINS_CHECK_VIEW_ID)
+            && self.no_modal_or_popup_active()
+        {
+            self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+        }
     }
 
     pub(crate) fn invalidate_account_state(&mut self) {
@@ -525,7 +532,7 @@ impl ChatWidget {
         Some(mask)
     }
 
-    pub(super) fn active_mode_kind(&self) -> ModeKind {
+    pub(crate) fn active_mode_kind(&self) -> ModeKind {
         self.active_collaboration_mask
             .as_ref()
             .and_then(|mask| mask.mode)
@@ -638,11 +645,19 @@ impl ChatWidget {
             self.config.cwd = local;
             self.permission_discovery = None;
         }
-        crate::session_state::retarget_workspace_root(
-            &mut self.current_workspace_roots,
-            &self.current_cwd,
-            &cwd,
-        );
+        if replay_kind.is_none()
+            && let Some(envs) = settings.environments.as_deref()
+            && !matches!(envs, [env] if env.environment_id != codex_exec_server::LOCAL_ENVIRONMENT_ID)
+            && let Some(confirmed) = &self.confirmed_permissions
+        {
+            self.current_workspace_roots.clone_from(&confirmed.roots);
+        } else {
+            crate::session_state::retarget_workspace_root(
+                &mut self.current_workspace_roots,
+                &self.current_cwd,
+                &cwd,
+            );
+        }
         crate::session_state::sync_local_workspace_roots(
             &mut self.config,
             &self.current_workspace_roots,

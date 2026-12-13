@@ -119,6 +119,11 @@ impl ChatWidget {
         display: SessionConfiguredDisplay,
         fork_parent_title: Option<String>,
     ) {
+        let pending = self.pending_cloud_thread;
+        if pending.is_some_and(|id| id != session.thread_id) {
+            return;
+        }
+        self.instruction_source_paths = session.instruction_source_paths.clone();
         self.windows_sandbox_host =
             if !self.windows_sandbox_local_server && self.remote_connection.is_some() {
                 crate::app::WindowsSandboxHost::Remote
@@ -139,6 +144,9 @@ impl ChatWidget {
         self.set_cloud_account_skills(Vec::new());
         self.session_network_proxy = session.network_proxy.clone();
         let previous_thread_id = self.thread_id;
+        // Initial thread setup can dismiss an account refresh before its model list arrives.
+        let initial_refresh_pending =
+            previous_thread_id.is_none() && self.model_popup_request_id.is_some();
         let needs_catalog_check = self.daybreak_refresh_pending;
         if self.provider_usage_changed(Some(&session)) {
             self.rate_limit_snapshots_by_limit_id.clear();
@@ -190,9 +198,10 @@ impl ChatWidget {
                 || provider_changed
                 || needs_catalog_check)
                 && self.daybreak_uses_api_key_auth();
-            let load_cloud_models = self.thread_params_mode == crate::ThreadParamsMode::Cloud
-                && self.model_catalog.models().is_empty();
-            if self.model_popup_request_id.is_none() && (refresh_provider || load_cloud_models) {
+            let load_missing_models = self.model_catalog.models().is_empty()
+                && (initial_refresh_pending
+                    || self.thread_params_mode == crate::ThreadParamsMode::Cloud);
+            if self.model_popup_request_id.is_none() && (refresh_provider || load_missing_models) {
                 self.refresh_account_scoped_models();
             }
             self.backend_banner_notice_model = None;
@@ -287,6 +296,12 @@ impl ChatWidget {
             Some(collaboration_mode) => {
                 self.set_effective_collaboration_mode(collaboration_mode.clone());
             }
+            None if pending.is_some() && self.active_mode_kind() == ModeKind::Plan => {
+                if let Some(mask) = &mut self.active_collaboration_mask {
+                    mask.model = Some(default_model);
+                    mask.reasoning_effort = Some(session.reasoning_effort.clone());
+                }
+            }
             None => {
                 self.active_collaboration_mask = Self::initial_collaboration_mask(
                     &self.config,
@@ -367,7 +382,6 @@ impl ChatWidget {
     }
 
     pub(crate) fn handle_thread_session(&mut self, session: ThreadSessionState) {
-        self.instruction_source_paths = session.instruction_source_paths.clone();
         let fork_parent_title = session.fork_parent_title.clone();
         self.on_session_configured_with_display_and_fork_parent_title(
             session,
@@ -377,7 +391,6 @@ impl ChatWidget {
     }
 
     pub(crate) fn handle_thread_session_quiet(&mut self, session: ThreadSessionState) {
-        self.instruction_source_paths = session.instruction_source_paths.clone();
         self.on_session_configured_with_display_and_fork_parent_title(
             session,
             SessionConfiguredDisplay::Quiet,
@@ -386,7 +399,6 @@ impl ChatWidget {
     }
 
     pub(crate) fn handle_side_thread_session(&mut self, session: ThreadSessionState) {
-        self.instruction_source_paths = session.instruction_source_paths.clone();
         let fork_parent_title = session.fork_parent_title.clone();
         self.on_session_configured_with_display_and_fork_parent_title(
             session,
@@ -495,7 +507,7 @@ impl ChatWidget {
 
     /// Show a provisional or manually chosen name before its server notification arrives.
     pub(crate) fn display_thread_name(&mut self, id: ThreadId, name: impl Into<Option<String>>) {
-        if self.thread_id == Some(id) {
+        if self.thread_id() == Some(id) {
             self.thread_name = name.into();
             self.refresh_status_surfaces();
             self.request_redraw();

@@ -413,6 +413,11 @@ impl App {
         let (app_event_tx, mut app_event_rx) = unbounded_channel();
         let saved_openings = super::sidebar_loading::Openings::default();
         let app_event_tx = AppEventSender::for_app(app_event_tx);
+        #[cfg(target_os = "linux")]
+        {
+            tui.suspend_context.sleep = app_event_tx.system_sleep.linux.clone();
+        }
+        let _system_sleep_monitor = crate::system_sleep::start(app_event_tx.system_sleep.clone());
         if let Some(message) = project_config_warning(&config) {
             app_event_tx.send(AppEvent::InsertHistoryCell(Box::new(
                 history_cell::StartupWarningsCell::new(vec![message]),
@@ -1940,7 +1945,17 @@ See the Codex keymap documentation for supported actions and examples."
                                 let Some(slot) = backends.slot(*backend_id) else { continue };
                                 slot
                             }
-                            _ => displayed_session,
+                            _ => match app.voice_backend_for_event(&event) {
+                                Some(owner) => {
+                                    // A parked call's backend may have disconnected. Never send
+                                    // its SDP, speech, or hangup through the displayed backend.
+                                    let Some(session) = backends.slot(owner) else {
+                                        continue;
+                                    };
+                                    session
+                                }
+                                None => displayed_session,
+                            },
                         };
                         // A modal deferred behind a snapshot reset still needs its first frame
                         // and protected-input drain when replay completes.

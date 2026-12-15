@@ -31,7 +31,7 @@ pub(crate) const CHATGPT_BLUE_200: (u8, u8, u8) = (99, 168, 248);
 pub(crate) const UI_ACCENT: (u8, u8, u8) = CHATGPT_BLUE_200;
 
 /// The result marker inherits the row fill, including the reverse-video selection fallback.
-pub(crate) fn task_marker(unread: bool, row: Style) -> ratatui::text::Span<'static> {
+pub(crate) fn task_marker_unthemed(unread: bool, row: Style) -> ratatui::text::Span<'static> {
     let (symbol, rgb, ansi) = if unread {
         ("●", (0x3b, 0x82, 0xf6), Color::Blue)
     } else {
@@ -59,7 +59,7 @@ pub(crate) enum StatusTone {
 }
 
 /// Semantic status colors that preserve the terminal's configured palette.
-pub(crate) fn status_style(tone: StatusTone) -> Style {
+pub(crate) fn status_style_unthemed(tone: StatusTone) -> Style {
     status_style_for(tone, default_bg(), effective_stdout_color_level())
 }
 
@@ -86,7 +86,7 @@ pub fn user_message_style() -> Style {
     user_message_style_for(default_bg())
 }
 
-pub(crate) fn draft_prompt_style() -> Style {
+pub(crate) fn draft_prompt_style_unthemed() -> Style {
     let style = user_message_style();
     match style.bg {
         Some(background) => painted_prompt_style(background),
@@ -109,7 +109,7 @@ pub(crate) fn shortcut_hud_style() -> Style {
 }
 
 /// Submitted prompts use a lighter fill than the editable composer in either theme.
-pub(crate) fn history_prompt_style() -> Style {
+pub(crate) fn history_prompt_style_unthemed() -> Style {
     let Some(background) = default_bg() else {
         return history_prompt_fallback(effective_stdout_color_level());
     };
@@ -140,7 +140,7 @@ pub fn proposed_plan_style() -> Style {
 }
 
 /// Returns a low-contrast rule style for separators within markdown tables.
-pub(crate) fn table_separator_style() -> Style {
+pub(crate) fn table_separator_style_unthemed() -> Style {
     table_separator_style_for(default_fg(), default_bg(), stdout_color_level())
 }
 
@@ -224,7 +224,7 @@ pub(crate) fn readable_color_on(preferred: Color, background: Option<Color>) -> 
 }
 
 /// Secondary text uses a measured foreground instead of terminal-dependent dimming.
-pub(crate) fn secondary_text_style() -> Style {
+pub(crate) fn secondary_text_style_unthemed() -> Style {
     let preferred = default_fg()
         .zip(default_bg())
         .map_or(Color::Reset, |(fg, bg)| {
@@ -249,7 +249,7 @@ pub(crate) fn quiet_workspace_style() -> Style {
     base.bg(fill).fg(readable_color_on(foreground, Some(fill)))
 }
 
-pub(crate) fn selection_style() -> Style {
+pub(crate) fn selection_style_unthemed() -> Style {
     contrast::selection_style(default_bg(), effective_stdout_color_level())
 }
 
@@ -298,7 +298,7 @@ fn user_message_accent_color_for(
 }
 
 /// Muted amber keeps the passive warning count visible without looking like an error.
-pub(crate) fn warning_notice_style() -> Style {
+pub(crate) fn warning_notice_style_unthemed() -> Style {
     warning_notice_style_for(default_bg(), effective_stdout_color_level())
 }
 
@@ -318,7 +318,7 @@ pub(crate) fn footer_hint_label_style() -> Style {
 }
 
 /// Returns the style for a user-authored message using the provided terminal background.
-pub fn user_message_style_for(terminal_bg: Option<(u8, u8, u8)>) -> Style {
+pub fn user_message_style_for_unthemed(terminal_bg: Option<(u8, u8, u8)>) -> Style {
     match terminal_bg {
         Some(bg) => Style::default().bg(user_message_bg(bg)),
         None => Style::default(),
@@ -337,7 +337,7 @@ fn painted_prompt_style(background: Color) -> Style {
     }
 }
 
-pub fn proposed_plan_style_for(terminal_bg: Option<(u8, u8, u8)>) -> Style {
+pub fn proposed_plan_style_for_unthemed(terminal_bg: Option<(u8, u8, u8)>) -> Style {
     match terminal_bg {
         Some(bg) => Style::default().bg(proposed_plan_bg(bg)),
         None => Style::default(),
@@ -349,7 +349,7 @@ pub(crate) fn accent_style_for(terminal_bg: Option<(u8, u8, u8)>) -> Style {
     Style::default().fg(accent_color_for(terminal_bg)).bold()
 }
 
-fn accent_color_for(terminal_bg: Option<(u8, u8, u8)>) -> Color {
+fn accent_color_for_unthemed(terminal_bg: Option<(u8, u8, u8)>) -> Color {
     let preferred = if terminal_bg.is_some_and(is_light) {
         LIGHT_BG_ACCENT_RGB
     } else {
@@ -549,3 +549,20 @@ mod tests {
         );
     }
 }
+
+// Fork: the themed versions of the `_unthemed` functions above. The module sits at the
+// end of the file, away from the imports and functions upstream edits.
+mod semantic;
+use semantic::accent_color_for;
+pub(crate) use semantic::composer_bg_rgb;
+pub(crate) use semantic::draft_prompt_style;
+pub(crate) use semantic::history_prompt_style;
+pub use semantic::proposed_plan_style_for;
+pub(crate) use semantic::secondary_text_style;
+pub(crate) use semantic::selection_style;
+pub(crate) use semantic::status_style;
+pub(crate) use semantic::table_separator_style;
+pub(crate) use semantic::task_marker;
+pub(crate) use semantic::ui_style;
+pub use semantic::user_message_style_for;
+pub(crate) use semantic::warning_notice_style;

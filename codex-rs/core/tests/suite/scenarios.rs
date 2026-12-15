@@ -121,6 +121,7 @@ use core_test_support::responses::ev_message_item_added;
 use core_test_support::responses::ev_output_text_delta;
 use core_test_support::responses::ev_response_created;
 use core_test_support::responses::ev_tool_search_call;
+use core_test_support::responses::mount_sse_once;
 use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::sse;
 use core_test_support::responses::start_mock_server;
@@ -1891,15 +1892,26 @@ enabled = true
         })))
         .mount(&server)
         .await;
-    let mock = mount_sse_sequence(
-        &server,
-        vec![sse(vec![
-            ev_response_created("skills-response"),
-            ev_assistant_message("skills", "The calendar agenda skill is available."),
-            ev_completed("skills-response"),
-        ])],
-    )
-    .await;
+    let mut responses = Vec::new();
+    if pathless == Some(true) {
+        responses.push(sse(vec![
+            ev_response_created("list-host"),
+            ev_custom_tool_call(
+                "list-calendar",
+                "exec",
+                r#"const result = await tools.skills__list({authority: {kind: "host"}, plugin: "calendar"});
+text(result.skills.map(skill => skill.package));
+text((await tools.skills__read({package: result.skills[0].package})).contents);"#,
+            ),
+            ev_completed("list-host"),
+        ]));
+    }
+    responses.push(sse(vec![
+        ev_response_created("skills-response"),
+        ev_assistant_message("skills", "The calendar agenda skill is available."),
+        ev_completed("skills-response"),
+    ]));
+    let mock = mount_sse_sequence(&server, responses).await;
     let chatgpt_base_url = server.uri();
     let test = test_codex()
         .with_model("gpt-6-astra")
@@ -1940,6 +1952,17 @@ enabled = true
         .await?;
 
     let requests = mock.requests();
+    if pathless == Some(true) {
+        let output = requests[1].custom_tool_call_output("list-calendar");
+        let items = &output["output"];
+        assert_eq!(items[1]["text"], r#"["calendar:agenda"]"#);
+        assert!(
+            items[2]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("List meetings with dates and attendees.")),
+            "{output}"
+        );
+    }
     insta::assert_snapshot!(
         if pathless == Some(true) {
             "astra_plugin_policy_host_read_pathless"
@@ -4498,10 +4521,6 @@ async fn environment_info_tool_defers_facts_until_lookup() -> Result<()> {
                 config.workspace_roots = vec![config.cwd.clone()];
                 config
                     .features
-                    .enable(Feature::DeferEnvironmentContext)
-                    .unwrap();
-                config
-                    .features
                     .set_enabled(Feature::CodeMode, code_mode)
                     .unwrap();
                 config
@@ -4509,6 +4528,7 @@ async fn environment_info_tool_defers_facts_until_lookup() -> Result<()> {
                     .set_enabled(Feature::CodeModeOnly, code_mode)
                     .unwrap();
             })
+            .with_model_info_override("gpt-5.5", |model| model.defer_environment_context = true)
             .build_with_auto_env(&server)
             .await?;
         let selection = test.executor_environment().selection();
@@ -4608,6 +4628,63 @@ async fn environment_info_tool_defers_facts_until_lookup() -> Result<()> {
         ));
     }
     insta::assert_snapshot!(snapshots.join("\n\n"));
+    Ok(())
+}
+
+/// Switching models appends matching environment facts or a roster without
+/// rewriting earlier turns. Staying on the same model needs no update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn environment_info_follows_model_changes() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let test = test_codex()
+        .with_config(configure_scenario_catalog)
+        .with_model_info_override("deferred-env", |model| {
+            model.defer_environment_context = true
+        })
+        .build_with_auto_env(&server)
+        .await?;
+
+    let mut history = Vec::new();
+    for (model, deferred, updates) in [
+        ("deferred-env", true, 1),
+        ("gpt-5.5", false, 2),
+        ("deferred-env", true, 3),
+        ("deferred-env", true, 3),
+    ] {
+        let mock = mount_sse_once(&server, sse(vec![ev_completed("done")])).await;
+        test.codex
+            .update_thread_settings(ThreadSettingsOverrides {
+                model: Some(model.to_string()),
+                ..Default::default()
+            })
+            .await?;
+        test.submit_text_turn("Check the workspace.").await?;
+        let request = mock.single_request();
+        let tools = request.body_json();
+        let lookup = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "environment_info");
+        let contexts = request
+            .message_input_texts("user")
+            .into_iter()
+            .filter(|text| text.starts_with("<environment_context>"))
+            .collect::<Vec<_>>();
+        assert_eq!(contexts.len(), updates);
+        assert!(contexts.starts_with(&history));
+        let current = contexts.last().unwrap();
+        assert_eq!(
+            (
+                lookup,
+                current.contains("<cwd>"),
+                current.contains("<shell>")
+            ),
+            (deferred, !deferred, !deferred)
+        );
+        history = contexts;
+    }
     Ok(())
 }
 

@@ -214,6 +214,13 @@ impl App {
             && (self.side_retention_enabled(tui) || self.scrollback_side_chats_enabled())
     }
 
+    /// A standalone Cloud session can change environments even without another host.
+    fn cloud_navigation_active(&self) -> bool {
+        self.config.features.enabled(Feature::TuiMultiBackend)
+            && (self.app_server_target == AppServerTarget::Cloud
+                || self.backend_registry.connected_cloud_owner().is_some())
+    }
+
     /// Apply queued app events before input can cross a backend or side-chat switch.
     pub(super) fn can_read_terminal_after_thread_switch(
         &self,
@@ -228,7 +235,7 @@ impl App {
                     // Apply earlier effort changes before a trial can switch models.
                     && self.presented_trial().is_none()
                     && !self.backtrack.revert_queued
-                    && !self.config.features.enabled(Feature::TuiMultiBackend)
+                    && !self.cloud_navigation_active()
                     && !self.side_retention_enabled(tui)
                     && self
                         .current_displayed_thread_id()
@@ -387,7 +394,11 @@ impl App {
             exit_info
         }
 
-        let (mut app_server, mut other_backends, backend_settings) = initial_backends.into_parts();
+        let super::backend_sessions::InitialBackendSessions {
+            initial: mut app_server,
+            others: mut other_backends,
+            mut cloud_discovery,
+        } = initial_backends;
         // Preserve singleton error propagation while releasing all sessions on multi-backend exits.
         macro_rules! startup_try {
             ($result:expr) => {
@@ -768,6 +779,14 @@ impl App {
                 &session_selection,
                 &initial_prompt,
                 &initial_images,
+            );
+        let mut offer_recap = matches!(&session_selection, SessionSelection::StartFresh)
+            && initial_prompt.is_none()
+            && initial_images.is_empty()
+            && tui.is_alt_screen_enabled()
+            && !crate::uses_remote_workspace_or_environment(
+                &app_server_target,
+                &environment_manager,
             );
         let thread_and_widget_started_at = Instant::now();
         let pending_startup_thread_start = matches!(
@@ -1479,6 +1498,10 @@ See the Codex keymap documentation for supported actions and examples."
             resumed_welcome = None;
         }
         let mut pending_startup_draft = Some(startup_draft.into_draft());
+        offer_recap &= !pending_startup_submission
+            && !pending_startup_draft
+                .as_ref()
+                .is_some_and(|draft| draft.last_composer_activity_at.is_some());
         if app_event_rx.is_empty() && !app.has_queued_startup_protected_request() {
             app.chat_widget.restore_startup_input_when_ready(
                 &mut pending_startup_draft,
@@ -1570,12 +1593,6 @@ See the Codex keymap documentation for supported actions and examples."
         ) {
             backends.set_preference_key(app.selected_backend_id(), "local");
         }
-        for (&owner, settings) in &backend_settings {
-            if settings.target == AppServerTarget::Cloud {
-                backends.set_preference_key(owner, "cloud");
-            }
-        }
-        backends.settings = backend_settings;
 
         let mut parked_side_completions = HashMap::<_, Vec<AppEvent>>::new();
         let mut previous_view = app.chat_widget.view_id().clone();
@@ -1595,12 +1612,13 @@ See the Codex keymap documentation for supported actions and examples."
                     }
                 }
                 backends.replay_ready_side_startup(&app);
-                let multi_backend = app.config.features.enabled(Feature::TuiMultiBackend);
-                let draft = multi_backend.then(|| app.backend_draft()).flatten();
-                let next_backend = draft
-                    .is_some()
+                let multi_backend = app.cloud_navigation_active();
+                let alternate = (multi_backend && backends.is_listening(displayed_owner))
                     .then(|| backends.next_listening_backend(displayed_owner))
                     .flatten();
+                app.chat_widget.has_alternate_backend = alternate.is_some();
+                let draft = multi_backend.then(|| app.backend_draft()).flatten();
+                let next_backend = draft.and(alternate);
                 let current_label = next_backend.and_then(|_| {
                     backends.displayed_name(displayed_session, &app.app_server_target)
                 });
@@ -1829,6 +1847,14 @@ See the Codex keymap documentation for supported actions and examples."
                         }
                         AppRunControl::Continue
                     }
+                    Some(result) = futures::future::OptionFuture::from(cloud_discovery.as_mut()) => {
+                        cloud_discovery = None;
+                        if let Some(backend) = result {
+                            let (client, config) = *backend;
+                            app.register_discovered_cloud(&mut backends, client, config);
+                        }
+                        AppRunControl::Continue
+                    }
                     Some(view) = futures::future::OptionFuture::from(cloud_environment_picker.as_mut()) => {
                         cloud_environment_picker = None;
                         app.chat_widget.replace_selection_view_if_present(
@@ -2002,11 +2028,16 @@ See the Codex keymap documentation for supported actions and examples."
                             }
                             AppRunControl::Continue
                         } else if let Some(crate::tui::TerminalInput::Event(event)) = event {
-                            if (matches!(
+                            let is_input = matches!(
                                 &event,
                                 TuiEvent::Key(key)
                                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
-                            ) || matches!(&event, TuiEvent::Paste(_)))
+                            ) || matches!(&event, TuiEvent::Paste(_));
+                            if is_input {
+                                offer_recap = false;
+                                app.chat_widget.cancel_year_recap_check();
+                            }
+                            if is_input
                                 && !app.reconnect.offline
                                 && pending_startup_draft.is_none()
                                 && !waiting_for_initial_session_configured
@@ -2258,6 +2289,17 @@ See the Codex keymap documentation for supported actions and examples."
                                 &mut pending_startup_submission,
                             );
                         }
+                        if offer_recap
+                            && pending_startup_draft.is_none()
+                            && !waiting_for_initial_session_configured
+                            && app.root_thread_id().is_some()
+                            && app.root_thread_id() == app.chat_widget.thread_id()
+                            && app_event_rx.is_empty()
+                            && !app.has_queued_startup_protected_request()
+                        {
+                            offer_recap = false;
+                            app.chat_widget.check_year_recap();
+                        }
                         if terminal_color_probe_pending
                             && app.ready_for_terminal_color_probe(!app_event_rx.is_empty())
                         {
@@ -2278,6 +2320,7 @@ See the Codex keymap documentation for supported actions and examples."
         }
         // Let the pending terminal poll unwind while the app server shuts down.
         tui.pause_events();
+        drop(cloud_discovery);
         app.chat_widget.cancel_image_paste();
         app.reconnect.cloud_resume = None;
         app.agents_overview.cloud_rows.reset();

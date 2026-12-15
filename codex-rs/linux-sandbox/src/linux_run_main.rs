@@ -29,7 +29,7 @@ use crate::proxy_routing::activate_proxy_routes_in_netns;
 use crate::proxy_routing::prepare_host_proxy_route_spec;
 use crate::proxy_routing::start_host_proxy_bridges;
 use crate::seccomp::ProxyRouting;
-use crate::seccomp::apply_sandbox_policies_to_current_thread;
+use crate::seccomp::apply_seccomp_to_current_thread;
 use codex_network_proxy::ManagedNetworkSandboxContext;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::PermissionProfile;
@@ -92,7 +92,7 @@ pub struct LinuxSandboxCommand {
     #[arg(long, hide = true, conflicts_with_all = ["use_legacy_landlock", "apply_seccomp_then_exec"])]
     expected_helper_mounts: Option<String>,
 
-    /// Request legacy Landlock mode. Bubblewrap is the default.
+    /// Request the legacy seccomp-only mode. Filesystem restrictions require bubblewrap.
     #[arg(long = "use-legacy-landlock", hide = true, default_value_t = false)]
     pub use_legacy_landlock: bool,
 
@@ -124,6 +124,10 @@ pub struct LinuxSandboxCommand {
         conflicts_with = "bundled_bwrap_fd"
     )]
     allow_unsealed_bwrap: bool,
+
+    /// Nonblocking executor socket for the selected inner route.
+    #[arg(long, hide = true, requires = "pin_inner_helper_with_fallback", value_parser = clap::value_parser!(i32).range(3..))]
+    inner_route_fd: Option<i32>,
 
     /// The retained bundled bwrap failed digest verification.
     #[arg(
@@ -225,6 +229,7 @@ pub fn run_main() -> ! {
         pin_inner_helper_with_fallback,
         bundled_bwrap_fd,
         allow_unsealed_bwrap,
+        inner_route_fd,
         bundled_bwrap_rejected,
         inner_exe_fd,
         verify_fd_mounts,
@@ -237,6 +242,16 @@ pub fn run_main() -> ! {
         inherit_pid_namespace,
         command,
     } = LinuxSandboxCommand::parse();
+    if inner_route_fd.is_some() && inner_route_fd == bundled_bwrap_fd {
+        panic!("inner route socket and bundled bubblewrap require distinct descriptors");
+    }
+    let route_socket = inner_route_fd.and_then(|fd| match crate::fd_mount::take_attachment(fd) {
+        Ok(file) => Some(std::os::unix::net::UnixStream::from(
+            std::os::fd::OwnedFd::from(file),
+        )),
+        Err(err) if err.raw_os_error() == Some(libc::EBADF) => None,
+        Err(err) => exit_with_bwrap_build_error(err.into()),
+    });
     let bundled = bundled_bwrap_fd.map(|fd| {
         crate::fd_mount::take_attachment(fd)
             .unwrap_or_else(|err| exit_with_bwrap_build_error(err.into()))
@@ -292,7 +307,9 @@ pub fn run_main() -> ! {
         file_system_sandbox_policy,
         network_sandbox_policy,
     } = resolve_permission_profile(permission_profile).unwrap_or_else(|err| panic!("{err}"));
-    ensure_legacy_landlock_mode_supports_policy(use_legacy_landlock, &file_system_sandbox_policy);
+    if use_legacy_landlock && !file_system_sandbox_policy.has_full_disk_write_access() {
+        panic!("filesystem-restricted execution requires bubblewrap to isolate app-server sockets");
+    }
 
     if credential_file_command_env_fd.is_some()
         != (!credential_file_path.is_empty() || verify_credential_procfs)
@@ -380,11 +397,9 @@ pub fn run_main() -> ! {
         } else {
             (None, None)
         };
-        if let Err(e) = apply_sandbox_policies_to_current_thread(
+        if let Err(e) = apply_seccomp_to_current_thread(
             &file_system_sandbox_policy,
             network_sandbox_policy,
-            &sandbox_policy_cwd,
-            /*apply_landlock_fs*/ false,
             managed_network.as_ref(),
             proxy_routing,
         ) {
@@ -494,11 +509,9 @@ pub fn run_main() -> ! {
     }
 
     if file_system_sandbox_policy.has_full_disk_write_access() && !allow_network_for_proxy {
-        if let Err(e) = apply_sandbox_policies_to_current_thread(
+        if let Err(e) = apply_seccomp_to_current_thread(
             &file_system_sandbox_policy,
             network_sandbox_policy,
-            &sandbox_policy_cwd,
-            /*apply_landlock_fs*/ false,
             managed_network.as_ref(),
             /*proxy_routing*/ None,
         ) {
@@ -509,8 +522,7 @@ pub fn run_main() -> ! {
 
     if !use_legacy_landlock {
         // Outer stage: bubblewrap first, then re-enter this binary in the
-        // sandboxed environment to apply seccomp. This path never falls back
-        // to legacy Landlock on failure.
+        // sandboxed environment to apply seccomp.
         let (proxy_route_spec, proxy_bridges) = if let Some(context) = &managed_network {
             let (proxy_route_spec, bridges) = prepare_host_proxy_route_spec(context, routing)
                 .unwrap_or_else(|err| panic!("failed to prepare host proxy routing bridge: {err}"));
@@ -584,17 +596,16 @@ pub fn run_main() -> ! {
                 allow_unsealed_bwrap,
                 bundled_bwrap_rejected,
                 projection,
+                route_report: route_socket.map(|socket| (socket, program)),
             },
             proxy_bridges,
         );
     }
 
-    // Legacy pipeline: apply in-process restrictions without bubblewrap.
-    if let Err(e) = apply_sandbox_policies_to_current_thread(
+    // Legacy mode reaches this path only with full filesystem write access.
+    if let Err(e) = apply_seccomp_to_current_thread(
         &file_system_sandbox_policy,
         network_sandbox_policy,
-        &sandbox_policy_cwd,
-        /*apply_landlock_fs*/ true,
         managed_network.as_ref(),
         /*proxy_routing*/ None,
     ) {
@@ -660,15 +671,6 @@ fn ensure_inner_stage_mode_is_valid(apply_seccomp_then_exec: bool, use_legacy_la
     }
 }
 
-fn ensure_legacy_landlock_mode_supports_policy(
-    use_legacy_landlock: bool,
-    file_system_sandbox_policy: &FileSystemSandboxPolicy,
-) {
-    if use_legacy_landlock && !file_system_sandbox_policy.has_full_disk_write_access() {
-        panic!("filesystem-restricted execution requires bubblewrap to isolate app-server sockets");
-    }
-}
-
 struct InnerLaunch {
     command: Vec<String>,
     pin_helper: bool,
@@ -676,6 +678,7 @@ struct InnerLaunch {
     allow_unsealed_bwrap: bool,
     bundled_bwrap_rejected: bool,
     projection: Option<crate::credential_file::Projection>,
+    route_report: Option<(std::os::unix::net::UnixStream, PathBuf)>,
 }
 
 fn run_bwrap_with_proc_fallback(
@@ -701,7 +704,7 @@ fn run_bwrap_with_proc_fallback(
     }
 
     // Select before the preflight, whose synthetic policy omits writable roots.
-    initialize_bwrap_launcher(
+    let system_bwrap = initialize_bwrap_launcher(
         file_system_sandbox_policy,
         sandbox_policy_cwd,
         transparent_tcp,
@@ -794,7 +797,46 @@ fn run_bwrap_with_proc_fallback(
     if !pinned {
         apply_inner_command_argv0(&mut bwrap_args.args);
     }
+    if let Some((mut socket, install_path)) = inner.route_report {
+        use std::io::Write;
+        // Report the final launch only. Each byte is independently countable.
+        let route = inner_route_marker(
+            pinned.then_some(install_path.as_path()),
+            system_bwrap.is_some(),
+        );
+        if let Some(candidate) = system_bwrap {
+            let host_access = match candidate.host_modifiable() {
+                Ok(true) => b'W',
+                Ok(false) => b'S',
+                Err(_) => b'U',
+            };
+            let _ = socket.write(&[route, host_access]);
+        } else {
+            let _ = socket.write(&[route]);
+        }
+    }
     exec_bwrap(bwrap_args.args, bwrap_args.preserved_files, transparent_tcp);
+}
+
+fn inner_route_marker(fd_install_path: Option<&Path>, system_bwrap: bool) -> u8 {
+    let Some(path) = fd_install_path else {
+        return b'P';
+    };
+    if system_bwrap {
+        let changed = match path.metadata() {
+            Ok(installed) => fs::metadata("/proc/self/exe").is_ok_and(|running| {
+                (installed.dev(), installed.ino()) != (running.dev(), running.ino())
+            }),
+            Err(err) => matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ),
+        };
+        if changed {
+            return b'R';
+        }
+    }
+    b'F'
 }
 
 fn bwrap_network_mode(

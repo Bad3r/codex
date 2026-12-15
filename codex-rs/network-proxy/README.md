@@ -121,6 +121,57 @@ Managed hosts must pass `--strict`, which rejects unknown fields at every typed 
 an explicit `constraints` object. Library callers use `StaticNetworkProxyConfig::from_slice_strict`
 for the same checks.
 
+#### Consult a policy engine on Unix
+
+An embedded proxy can use `NetworkProxyBuilder::policy_decider`. To use a separate policy
+process with the standalone executable, run
+
+```bash
+codex-network-proxy --config /path/to/network-proxy.json --strict --policy-socket /run/policy/ask.sock
+```
+
+The resolved JSON must explicitly set `constraints.allowlist_expansion_enabled` to `true`.
+Never enable expansion for a fixed managed allowlist. `--strict` validates the configuration.
+Use a canonical path to a private socket (0600) in a private directory (0700).
+The proxy checks the peer UID against the socket owner. Isolate that UID, the
+configuration, and the whole path from the workload.
+Use a dedicated socket for each policy context. Workload Unix socket grants cannot be
+combined with this option, since an allowed path could alias the policy socket.
+
+Explicit domain denials win. Static allows skip the engine, so omit grants that the engine
+needs to review. On a reviewable miss the proxy opens one Unix stream and writes a JSON
+line such as `{"host":"example.org","port":443}`. The engine reads the line, returns
+the JSON boolean `true` or `false` (at most 16 bytes), and closes the stream.
+Only `true` approves. Set `network.allow_upstream_proxy` to `false` to enforce
+address restrictions at the final dial. By default the proxy can inherit an upstream
+proxy from the environment. In that case the upstream may resolve the name again
+and choose an IP that Codex cannot check.
+
+The answer covers the current TCP destination check. A CONNECT or SOCKS tunnel can carry
+many requests. UDP misses stay denied. The proxy sends no path, headers, body, or
+command identity and never saves a domain grant.
+An unavailable engine, invalid reply, 30-second timeout, or more than 32 pending checks
+denies the affected request. Without `--policy-socket`, misses stay denied.
+
+### Run under a supervisor
+
+For a host supervisor, `--http-addr 127.0.0.1:0` and `--socks-addr 127.0.0.1:0`
+override only local listener addresses; the policy file is unchanged. Overrides must be
+loopback addresses. `--ready-file /run/proxy/generation-ready.json` atomically creates a
+new JSON file after listeners are reserved and started:
+`{"http_addr":"127.0.0.1:PORT","socks_addr":null}` (or the SOCKS address when enabled).
+Use a fresh path for each launch in a private supervisor directory. The workload must
+be unable to write or replace the file or any parent directory, or it can forge readiness.
+File permissions alone cannot protect the marker from a workload running as the same user.
+Monitor the process and close workload routing when it exits.
+
+`--ignore-proxy-env` disables environment-selected upstream proxies without changing the
+resolved policy, including for intercepted HTTPS. This permits direct transport when the
+host has its own routing adapter and avoids accidentally looping through inherited proxy
+variables. `--mitm-ca-certificate PATH --mitm-ca-key PATH` selects host-owned CA material
+when the policy already enables interception. Both paths are required; keep the private
+key outside the workload. These runtime options do not widen domain or method permissions.
+
 ### 3) Point a client at it
 
 For HTTP(S) traffic:
@@ -341,3 +392,22 @@ combine body bindings in one action to avoid ambiguous transformation order.
 All native buffering stages share eight request slots, with a five-second bounded
 wait. Each lease follows the prepared body until consumed or dropped; the 16 MiB
 body cap bounds retained memory even when upstream connections are slow.
+
+### Controller lifetime on Linux
+
+With `--strict --policy-socket PATH --policy-session`, omit `--config`. The first
+stream receives a four-byte big-endian length and at most 1 MiB of JSON
+`[strict_policy_json_string, managed_review_domains]`. Managed review selectors
+travel separately because ordinary JSON cannot grant or override them. The
+controller holds the stream open. The proxy watches it during startup and while
+serving requests. EOF, a read error or unexpected data cancels startup or stops
+the running proxy and its tunnels. There is no heartbeat. If the controller hangs
+or another process keeps its end open after a crash, statically allowed traffic
+can continue.
+
+The proxy can exit during a stalled readiness write. Use a fresh private directory
+for each launch and clean up any remaining files after the process exits.
+Further connections must have the same controller PID and add
+`protocol` (`http`, `https_connect`, or `socks5_tcp`) to the question.
+Use a new socket and process for each session. The server must authenticate
+the expected child before sending the policy or handling any questions.

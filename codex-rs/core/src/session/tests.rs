@@ -7113,7 +7113,7 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
             Some(&codex_exec_server::FileSystemEnvironmentAccessor::unrestricted(&skill_fs)),
         )
         .await;
-    let turn_context = Session::make_turn_context(
+    let turn_context = session.make_turn_context(
         thread_id,
         SessionId::from(thread_id),
         Arc::clone(&session.services.granted_permissions_by_environment_id),
@@ -9422,7 +9422,7 @@ where
             Some(&codex_exec_server::FileSystemEnvironmentAccessor::unrestricted(&skill_fs)),
         )
         .await;
-    let turn_context = Arc::new(Session::make_turn_context(
+    let turn_context = Arc::new(session.make_turn_context(
         thread_id,
         SessionId::from(thread_id),
         Arc::clone(&session.services.granted_permissions_by_environment_id),
@@ -10316,6 +10316,7 @@ async fn step_context_keeps_its_mcp_runtime_for_tools() -> anyhow::Result<()> {
             tool_input_schema_max_bytes: None,
             omit_tools_from: None,
             disabled_reason: None,
+            upstream_url: None,
             startup_timeout_sec: None,
             tool_timeout_sec: None,
             default_tools_approval_mode: None,

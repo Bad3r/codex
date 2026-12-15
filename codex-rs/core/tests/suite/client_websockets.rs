@@ -827,7 +827,7 @@ async fn responses_websocket_request_prewarm_reuses_connection() {
         &inference_trace,
     ));
     {
-        let mut exhausted = budget.0.lock().await;
+        let mut exhausted = budget.exhausted.lock().await;
         assert!(generation.as_mut().now_or_never().is_none());
         *exhausted = true;
     }
@@ -853,7 +853,7 @@ async fn responses_websocket_request_prewarm_reuses_connection() {
         )
         .await
         .expect("websocket prewarm failed");
-    *budget.0.lock().await = false;
+    *budget.exhausted.lock().await = false;
     stream_until_complete(&mut client_session, &harness, &prompt).await;
 
     assert_eq!(server.handshakes().len(), 1);
@@ -2788,6 +2788,14 @@ async fn responses_websocket_v2_after_error_uses_full_create_without_previous_re
 #[test_case::test_case(
     json!({"type": "error", "status": 400, "error": {"code": "budget_reached"}}),
     CodexErrorInfo::SessionBudgetExceeded; "budget HTTP envelope"
+)]
+#[test_case::test_case(
+    json!({"type": "error", "status": 403, "error": {"code": "daybreak_red_strong_session_required"}}),
+    CodexErrorInfo::HttpConnectionFailed { http_status_code: Some(403) }; "strong_session_required"
+)]
+#[test_case::test_case(
+    json!({"type": "error", "error": {"code": "daybreak_red_strong_session_required"}}),
+    CodexErrorInfo::Other; "statusless strong_session_required"
 )]
 #[test_case::test_case(
     json!({"type": "error", "sequence_number": 0, "error": {"code": "bio_policy", "message": "policy rejection"}}),

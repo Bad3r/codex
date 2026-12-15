@@ -186,6 +186,7 @@ impl App {
                     | AppEvent::FinishPromptRevert { .. }
                     | AppEvent::ManagedWorktreeCreated(_)
                     | AppEvent::AgentsOverviewWorktreeCreated(_)
+                    | AppEvent::ToggleAgentsOverviewPin { .. }
                     | AppEvent::AgentsOverviewPinToggled { .. }
                     | AppEvent::ThreadNameSaved { .. }
                     | AppEvent::ArchiveFinished { .. }
@@ -215,7 +216,6 @@ impl App {
         let overview_action_thread = match &event {
             AppEvent::ForkAgentsOverviewThread { thread_id }
             | AppEvent::RenameAgentsOverviewThread { thread_id, .. }
-            | AppEvent::ToggleAgentsOverviewPin { thread_id, .. }
             | AppEvent::RunAgentsOverviewAction { thread_id, .. }
             | AppEvent::StopAgentsOverviewThread { thread_id } => Some(*thread_id),
             _ => None,
@@ -226,9 +226,6 @@ impl App {
             _ => overview_action_thread.and_then(|id| self.backend_registry.owner(id)),
         };
         if overview_action_owner.is_some_and(|owner| owner != app_server.backend_id()) {
-            if matches!(&event, AppEvent::ToggleAgentsOverviewPin { .. }) {
-                self.repaint_agents_overview();
-            }
             self.add_agents_overview_error("Open this task before using that action.".into());
             return Ok(AppRunControl::Continue);
         }
@@ -3250,10 +3247,13 @@ impl App {
             AppEvent::PersistDaybreakSelection { thread_id, enabled } => {
                 Box::pin(self.persist_daybreak_selection(app_server, thread_id, enabled)).await;
             }
+            AppEvent::SwitchToDaybreakModel { thread_id, model } => {
+                Box::pin(self.switch_to_daybreak_model(app_server, thread_id, model)).await;
+            }
             AppEvent::DisableUnavailableDaybreak { thread_id, model } => {
                 if self.chat_widget.current_model() == model
                     && self.chat_widget.should_disable_daybreak(&model)
-                    && Box::pin(self.persist_daybreak_selection(app_server, thread_id, /*enabled*/ false)).await
+                    && Box::pin(self.set_thread_daybreak(app_server, thread_id, /*enabled*/ false)).await
                 {
                     self.chat_widget.add_info_message(
                         format!("Daybreak has been turned off for new turns because it is not available for {model} with your current account and server. Prior cybersecurity context in this thread may cause a refusal. You can switch back to a model where you have Daybreak access and use /daybreak to re-enable it."),
@@ -3713,6 +3713,7 @@ impl App {
             AppEvent::SelectAgentsOverviewThread { thread_id }
                 if self.threads.overview.pending_archives.contains_key(&thread_id) => {}
             AppEvent::SelectAgentsOverviewThread { thread_id } => {
+                let selection = self.docked_selection(thread_id);
                 let result = crate::boxed_future!(self.select_agents_overview_thread(tui, app_server, thread_id)).await;
                 match result? {
                     AppRunControl::Continue
@@ -3720,13 +3721,9 @@ impl App {
                             && self.overview_selected_index().is_none() => {
                         self.open_agents_overview(app_server);
                     }
-                    AppRunControl::Continue
-                        if self.agents_overview.workspace.is_open()
-                            && self.current_displayed_thread_id() == Some(thread_id) => {
-                        self.focus_workspace_composer(tui);
-                        self.repaint_agents_overview();
+                    AppRunControl::Continue => {
+                        self.finish_docked_selection(tui, app_server, selection).await;
                     }
-                    AppRunControl::Continue => {}
                     AppRunControl::Exit(reason) => return Ok(AppRunControl::Exit(reason)),
                 }
             }
@@ -3802,8 +3799,10 @@ impl App {
             AppEvent::ThreadNameSaved { key, saved } => {
                 self.finish_thread_rename(app_server, key, saved).await;
             }
-            AppEvent::ToggleAgentsOverviewPin { thread_id, pinned } => {
-                self.toggle_agents_overview_pin(app_server, thread_id, pinned);
+            AppEvent::ToggleAgentsOverviewPin { thread_id, pinned, target } => {
+                self.toggle_agents_overview_pin(thread_id, pinned, target, async |cloud| {
+                    cloud.preview_login_is_current().await
+                });
             }
             AppEvent::AgentsOverviewPinToggled {
                 backend_id,
@@ -4045,7 +4044,7 @@ impl App {
                     }
                 }
             }
-            AppEvent::SidebarDocumentLoaded { backend_id, parent, tab, request, result } => {
+            AppEvent::SidebarDocumentLoaded { backend_id, parent, tab, request, local_file, result } => {
                 let model_load = self.model_preview_load == Some(request);
                 if model_load {
                     self.model_preview_load = None;
@@ -4056,6 +4055,7 @@ impl App {
                 {
                     let snapshot = model_load && doc.model_loading() && app_server.backend_id() == backend_id;
                     if snapshot || doc.watch.as_ref().is_some_and(|(id, _)| *id == request) {
+                        doc.path_actions.set_local_file(local_file.map(|file| file.for_preview(&result)));
                         doc.loaded(result);
                         tui.frame_requester().schedule_frame();
                     }
@@ -4546,6 +4546,36 @@ impl App {
             AppEvent::KeymapCleared { context, action } => {
                 self.apply_keymap_clear(context, action).await;
                 self.merge_startup_warnings(tui, &history_cell::StartupWarningsCell::default());
+            }
+            AppEvent::YearRecap(action) => {
+                if !crate::uses_remote_workspace_or_environment(
+                    &self.app_server_target,
+                    &self.environment_manager,
+                ) && self.overlay.is_none()
+                    && !self.has_queued_startup_protected_request()
+                    && !self.chat_widget.has_pending_protected_request()
+                {
+                    // The player owns keyboard input, including voice mute and stop shortcuts.
+                    let voice_active = self.voice_owner_thread_id().is_some();
+                    if matches!(action, crate::chatwidget::year_recap::Action::Watch | crate::chatwidget::year_recap::Action::Replay)
+                        && (voice_active || self.running_side_thread_id().await.is_some())
+                    {
+                        self.chat_widget.retire_year_recap();
+                        let message = if voice_active {
+                            "Stop voice mode before watching your recap from /usage."
+                        } else {
+                            "A side chat is running. Try again from /usage when it finishes."
+                        };
+                        self.chat_widget.add_info_message(
+                            message.into(),
+                            /*hint*/ None,
+                        );
+                    } else {
+                        Box::pin(self.chat_widget.year_recap_action(tui, action, app_server.request_handle())).await;
+                    }
+                } else {
+                    self.chat_widget.retire_year_recap();
+                }
             }
             AppEvent::GenerateRecap { thread_id } => {
                 if self.current_displayed_thread_id() == Some(thread_id) {

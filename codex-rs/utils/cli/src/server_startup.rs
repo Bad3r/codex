@@ -59,6 +59,34 @@ impl ServerStartupOptions {
 }
 
 impl OverrideUsage {
+    /// Group explicit overrides being migrated into one client-local launch notice.
+    pub fn tui_migration_hint(&self) -> Option<String> {
+        let server_keys = ServerStartupOptions::default()
+            .options()
+            .into_iter()
+            .map(|(key, _, _)| key);
+        let keys = crate::ConversationFlag::KEYS
+            .iter()
+            .copied()
+            .chain(server_keys)
+            .filter(|key| self.contains(key))
+            .collect::<Vec<_>>();
+        if keys.is_empty() {
+            return None;
+        }
+        let mut hint = format!("-c/--config is deprecated for {}.", keys.join(", "));
+        if self.contains("model") {
+            hint.push_str(" Use --model <MODEL> for new conversations.");
+        }
+        if keys != ["model"] {
+            hint.push_str(" Save defaults in config.toml.");
+        }
+        if self.contains("log_dir") {
+            hint.push_str(" Use an absolute path for log_dir. Relative paths start in the folder containing config.toml.");
+        }
+        Some(hint)
+    }
+
     pub fn warn_about_server_options(&self) {
         for (key, _, _) in ServerStartupOptions::default().options() {
             if self.contains(key) {

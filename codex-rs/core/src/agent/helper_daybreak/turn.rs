@@ -1,7 +1,6 @@
 //! Resolve a helper or goal's saved Daybreak choice once, before its turn starts.
 //! The existing turn program then travels with normal and compaction requests.
 use super::Enrollment;
-use super::SavedChoiceSource;
 use super::SavedIntent;
 use super::eligible_owner;
 use super::saved_choice;
@@ -16,8 +15,7 @@ use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::SavedDaybreakChoice;
 use codex_protocol::turn_input::CyberAccessProgram;
 
-pub(super) const ACCOUNT_CHANGED: &str =
-    "The account for this thread's saved Daybreak choice has changed.";
+const ACCOUNT_CHANGED: &str = "The account for this thread's saved Daybreak choice has changed.";
 
 /// An implicit program stays bound to the account whose choice selected it.
 pub(crate) struct SavedProgramResolution(Result<AuthOwner, String>);
@@ -56,6 +54,12 @@ pub(crate) fn explicit_program_for_spawn(turn: &TurnContext) -> Option<CyberAcce
     } else {
         turn.cyber_access_program
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SavedChoiceSource {
+    Goal,
+    Helper,
 }
 
 /// The credential owner at admission, captured before preparing the new turn.
@@ -107,11 +111,11 @@ impl DaybreakTurnAdmission {
         {
             return;
         }
-        // Goals follow the foreground model rule. A helper's own saved choice stays strict.
+        // Only goals follow the user-selected model's Daybreak requirement.
         let programs = turn.model_info().available_access_programs.as_ref();
         let required = self.source == SavedChoiceSource::Goal
             && programs.is_some_and(ModelAccessPrograms::requires_daybreak);
-        let (choice, owner) = match saved_choice(session, self.source).await {
+        let (choice, owner) = match saved_choice(session).await {
             Ok(_) if required => (Ok(SavedDaybreakChoice::On), self.owner.clone()),
             Ok(Some(enabled)) => (
                 Ok(SavedDaybreakChoice::from(Some(enabled))),
@@ -154,57 +158,25 @@ impl DaybreakTurnAdmission {
     }
 }
 
-pub(crate) fn select_program(
+fn select_program(
     model: &ModelInfo,
     choice: SavedDaybreakChoice,
 ) -> Result<Option<CyberAccessProgram>, String> {
-    let Some(programs) = model.available_access_programs.as_ref() else {
-        return Ok(None);
+    let Some(programs) = model
+        .available_access_programs
+        .as_ref()
+        .filter(|p| !p.cyber.is_empty())
+    else {
+        // Omitting the program can enable Daybreak on the server even when the user chose Off.
+        return Ok((choice == SavedDaybreakChoice::Off).then_some(CyberAccessProgram::Standard));
     };
-    let selected = programs.select_saved(choice);
-    if selected.is_none() {
-        match choice {
-            SavedDaybreakChoice::On if !programs.cyber.is_empty() => {
-                return Err(format!(
-                    "Model {} does not advertise Daybreak support. Turn Daybreak off or choose a compatible model.",
-                    model.slug
-                ));
-            }
-            SavedDaybreakChoice::Off => {
-                return Err(format!(
-                    "Model {} does not advertise Standard. Choose a model that supports turning Daybreak off.",
-                    model.slug
-                ));
-            }
-            SavedDaybreakChoice::On | SavedDaybreakChoice::Unset => {}
-        }
-    }
-    Ok(selected)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn missing_metadata_and_unset_choice_preserve_implicit_selection() {
-        let mut model = codex_models_manager::bundled_models_response()
-            .unwrap()
-            .models
-            .remove(0);
-        model.available_access_programs = None;
-        assert_eq!(select_program(&model, SavedDaybreakChoice::Off), Ok(None));
-        for cyber in [vec![], vec![CyberAccessProgram::DaybreakRed]] {
-            model.available_access_programs = Some(ModelAccessPrograms {
-                cyber,
-                daybreak_availability: Default::default(),
-            });
-            assert_eq!(select_program(&model, SavedDaybreakChoice::Unset), Ok(None));
-            assert!(
-                select_program(&model, SavedDaybreakChoice::Off)
-                    .unwrap_err()
-                    .contains("does not advertise Standard")
-            );
-        }
+    match (choice, programs.select_saved(choice)) {
+        (_, Some(program)) => Ok(Some(program)),
+        (SavedDaybreakChoice::On, None) => Ok(programs.standard()),
+        (SavedDaybreakChoice::Off, None) => Err(format!(
+            "Model {} does not advertise Standard. Choose a model that supports turning Daybreak off.",
+            model.slug
+        )),
+        (SavedDaybreakChoice::Unset, None) => Ok(None),
     }
 }

@@ -3,7 +3,6 @@
 use crate::CodexThread;
 use crate::StartThreadOptions;
 use crate::ThreadManager;
-use crate::agent::helper_daybreak::SavedChoiceSource;
 use crate::agent::helper_daybreak::SavedIntent;
 use crate::agent::helper_daybreak::saved_choice;
 use crate::agent::helper_daybreak::turn::DaybreakTurnAdmission;
@@ -265,10 +264,7 @@ async fn native_spawn_captures_the_saved_choice(
             !path.exists(),
             "parent rollout should still be unmaterialized"
         );
-        assert_eq!(
-            saved_choice(&root.thread.session, SavedChoiceSource::Helper).await,
-            Ok(pending)
-        );
+        assert_eq!(saved_choice(&root.thread.session).await, Ok(pending));
     }
     root.thread
         .start_or_steer_turn(
@@ -322,7 +318,9 @@ async fn native_spawn_captures_the_saved_choice(
         .map(|enabled| SavedDaybreakChoice::from(Some(enabled)));
     assert_eq!(saved(child.thread_extension_data()), expected);
     assert_eq!(saved(&child_turn.extension_data), expected);
-    assert_eq!(child_turn.cyber_access_program, explicit);
+    let expected_program = explicit
+        .or((expected == Some(SavedDaybreakChoice::Off)).then_some(CyberAccessProgram::Standard));
+    assert_eq!(child_turn.cyber_access_program, expected_program);
 
     if stored == Some(true) {
         let constructed = child
@@ -449,7 +447,10 @@ async fn native_spawn_captures_the_saved_choice(
             .await
             .expect("admit next helper turn");
         let next = admitted_turn(&mut turns, &child).await;
-        assert_eq!(next.cyber_access_program, None);
+        assert_eq!(
+            next.cyber_access_program,
+            Some(CyberAccessProgram::Standard)
+        );
         assert_eq!(saved(&next.extension_data), Some(SavedDaybreakChoice::Off));
         assert_eq!(
             saved(child.thread_extension_data()),
@@ -652,6 +653,27 @@ async fn goal_daybreak_follows_saved_choice_without_leaking_to_foreground() {
     assert!(!thread.daybreak_program_propagation_enrolled());
     assert_eq!(continuation.cyber_access_program, Some(standard));
 
+    let auth = manager.auth_manager();
+    codex_login::auth::login_with_chatgpt_auth_tokens(
+        home.path(),
+        "header.e30.changed",
+        "other-account",
+        /*chatgpt_plan_type*/ None,
+    )
+    .expect("switch account");
+    auth.reload().await;
+    let error = continuation
+        .extension_data
+        .get::<crate::agent::helper_daybreak::turn::SavedProgramResolution>()
+        .unwrap()
+        .validate()
+        .expect_err("account switch invalidates the prepared turn");
+    assert!(
+        error
+            .to_string()
+            .contains("saved Daybreak choice has changed")
+    );
+
     thread
         .session
         .abort_all_tasks(TurnAbortReason::Interrupted)
@@ -662,37 +684,6 @@ async fn goal_daybreak_follows_saved_choice_without_leaking_to_foreground() {
         .unwrap();
     let next_foreground = admitted_turn(&mut turns, thread).await;
     assert_eq!(next_foreground.cyber_access_program, None);
-
-    let auth = manager.auth_manager();
-    codex_login::auth::login_with_chatgpt_auth_tokens(
-        home.path(),
-        "header.e30.changed",
-        "other-account",
-        /*chatgpt_plan_type*/ None,
-    )
-    .expect("switch account");
-    auth.reload().await;
-    thread
-        .session
-        .abort_all_tasks(TurnAbortReason::Interrupted)
-        .await;
-    thread
-        .start_goal_turn_if_idle(goal_request())
-        .await
-        .expect("admit and reject old owner's program before sampling");
-    let switched = admitted_turn(&mut turns, thread).await;
-    assert_eq!(switched.cyber_access_program, None);
-    let error = switched
-        .extension_data
-        .get::<crate::agent::helper_daybreak::turn::SavedProgramResolution>()
-        .expect("guard old owner's choice")
-        .validate()
-        .expect_err("account switch invalidates old preference");
-    assert!(
-        error
-            .to_string()
-            .contains("saved Daybreak choice has changed")
-    );
     thread.shutdown_and_wait().await.expect("shut down root");
 }
 
@@ -757,7 +748,10 @@ async fn nested_helper_uses_resolved_program_when_catalog_metadata_is_missing(
         .start_or_steer_turn(TurnInputRequest::user_input(text()))
         .await?;
     let local = admitted_turn(&mut turns, &nested).await;
-    assert_eq!(local.cyber_access_program, None);
+    assert_eq!(
+        local.cyber_access_program,
+        enabled.then_some(CyberAccessProgram::Standard)
+    );
     nested.shutdown_and_wait().await?;
     child.shutdown_and_wait().await?;
     root.thread.shutdown_and_wait().await?;

@@ -23,7 +23,6 @@ use crate::session_resume::ResumeCwdContext;
 use crate::session_resume::effective_resume_cwd_mode;
 use crate::session_resume::read_session_cwd;
 use crate::session_resume::resolve_cwd_for_resume_or_fork;
-pub use crate::startup_error::LocalStateDbStartupError;
 use additional_dirs::add_dir_warning_message;
 use app::App;
 pub use app::AppExitInfo;
@@ -36,6 +35,7 @@ use codex_app_server_client::AppServerClient;
 use codex_app_server_client::DEFAULT_IN_PROCESS_CHANNEL_CAPACITY;
 use codex_app_server_client::InProcessAppServerClient;
 use codex_app_server_client::InProcessClientStartArgs;
+pub use codex_app_server_client::LocalStateDbStartupError;
 use codex_app_server_client::RemoteAppServerClient;
 use codex_app_server_client::RemoteAppServerConnectArgs;
 pub use codex_app_server_client::RemoteAppServerEndpoint;
@@ -217,6 +217,7 @@ mod service_tier_resolution;
 mod session_archive_commands;
 mod session_lock;
 mod session_log;
+mod session_logs;
 mod session_queue_commands;
 mod session_resume;
 mod session_start;
@@ -230,7 +231,6 @@ mod skills_helpers;
 mod slash_command;
 mod slash_command_settings;
 mod startup_draft;
-mod startup_error;
 mod startup_hooks_review;
 mod startup_orchestration;
 mod startup_preflight;
@@ -1290,6 +1290,7 @@ async fn run_ratatui_app(
     >,
     startup_draft: startup_draft::StartupDraft,
 ) -> color_eyre::Result<AppExitInfo> {
+    let tui_log_dir = initial_config.log_dir.clone();
     // Capture host credentials and project inputs before resume/fork reloads executor config.
     let mut backend_preference_context = app::backend_selection::BackendPreferenceContext::new(
         &initial_config,
@@ -2510,6 +2511,7 @@ async fn run_ratatui_app(
         session_selection,
         initial_permission_config,
         feedback,
+        tui_log_dir,
         is_first_run,
         should_prompt_windows_sandbox_nux_at_startup,
         app_server_target,

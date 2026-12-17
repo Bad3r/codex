@@ -676,10 +676,10 @@ impl InProcessAppServerRequestHandle {
 
 impl AppServerRequestHandle {
     /// Lists linked skills and ChatGPT skill names for the selected Cloud account.
-    /// A missing inventory means discovery failed but the account was reverified.
+    /// Missing sources failed discovery but the account was reverified.
     pub async fn cloud_account_skills(
         &self,
-    ) -> color_eyre::eyre::Result<Option<Vec<codex_core_plugins::remote::AccountSkill>>> {
+    ) -> color_eyre::eyre::Result<codex_core_plugins::remote::AccountSkillCatalog> {
         match self {
             Self::Cloud(handle) => handle.uploaded_skills().await,
             Self::InProcess(_) | Self::Remote(_) => {
@@ -1178,6 +1178,7 @@ mod tests {
                 "thread".to_string(),
                 "turn".to_string(),
                 codex_app_server_protocol::ThreadItemPayload::AgentMessage {
+                    file_environment: None,
                     moderation: None,
                     id: "item".to_string(),
                     text: text.to_string(),

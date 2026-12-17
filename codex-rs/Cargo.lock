@@ -2250,7 +2250,6 @@ dependencies = [
  "futures",
  "hmac 0.12.1",
  "http 1.4.0",
- "image",
  "insta",
  "keyring",
  "libc",
@@ -5098,7 +5097,10 @@ name = "codex-rollout"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
+ "blake3",
  "chrono",
+ "codex-context-fragments",
  "codex-extension-items",
  "codex-file-search",
  "codex-git-utils",
@@ -5108,6 +5110,7 @@ dependencies = [
  "codex-state",
  "codex-utils-absolute-path",
  "codex-utils-cargo-bin",
+ "codex-utils-image",
  "codex-utils-output-truncation",
  "codex-utils-path",
  "codex-utils-process",
@@ -5313,6 +5316,7 @@ name = "codex-state"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "chrono",
  "codex-file-system",
  "codex-git-utils",
@@ -5320,6 +5324,7 @@ dependencies = [
  "codex-protocol",
  "codex-utils-absolute-path",
  "codex-utils-model-facing-id",
+ "codex-utils-path",
  "file-id",
  "libsqlite3-sys",
  "log",
@@ -5662,6 +5667,7 @@ name = "codex-uds"
 version = "0.0.0"
 dependencies = [
  "async-io",
+ "codex-utils-path",
  "libc",
  "pretty_assertions",
  "tempfile",
@@ -5921,6 +5927,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "codex-utils-absolute-path",
+ "codex-utils-model-facing-id",
  "pretty_assertions",
  "schemars 0.8.22",
  "serde",
@@ -6497,6 +6504,7 @@ dependencies = [
  "codex-features",
  "codex-guardian-context",
  "codex-guardian-v2",
+ "codex-guardian-v3",
  "codex-home",
  "codex-hooks",
  "codex-http-client",
@@ -11214,8 +11222,8 @@ dependencies = [
 
 [[package]]
 name = "mxc-sdk"
-version = "1.1.0"
-source = "git+https://github.com/microsoft/mxc?rev=c66201839d63cae2239db5e92f1f1d6076cf5181#c66201839d63cae2239db5e92f1f1d6076cf5181"
+version = "1.2.0"
+source = "git+https://github.com/microsoft/mxc?rev=d666552e8d88074f337ac522973341221f5f15cb#d666552e8d88074f337ac522973341221f5f15cb"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

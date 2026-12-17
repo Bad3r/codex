@@ -45,7 +45,6 @@ use codex_protocol::openai_models::ReasoningEffort;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_approval_presets::ApprovalPreset;
 use codex_utils_path_uri::PathUri;
-use strum_macros::IntoStaticStr;
 use uuid::Uuid;
 
 use crate::app_command::AppCommand;
@@ -344,7 +343,7 @@ impl std::fmt::Debug for OriginRequestHandle {
 }
 
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, IntoStaticStr)]
+#[derive(Debug)]
 pub(crate) enum AppEvent {
     /// The local operating system is entering sleep.
     SystemSleep,
@@ -361,6 +360,7 @@ pub(crate) enum AppEvent {
     StatuslineRead(crate::chatwidget::StatuslineReadEvent),
     Dot(crate::dot::Event),
     AccountEmailLoaded {
+        chatgpt_identity: Option<(String, String)>,
         request_id: uuid::Uuid,
         email: Option<String>,
         workspace: Option<String>,
@@ -2053,12 +2053,14 @@ pub(crate) enum AppEvent {
 
     /// Open the feedback note entry overlay after the user selects a category.
     OpenFeedbackNote {
+        share: Option<FeedbackShareTarget>,
         category: FeedbackCategory,
         consent: FeedbackConsent,
     },
 
     /// Open the attachment consent popup for feedback after selecting a category.
     OpenFeedbackConsent {
+        share: Option<FeedbackShareTarget>,
         category: FeedbackCategory,
     },
 
@@ -2295,9 +2297,16 @@ pub(crate) enum FeedbackCategory {
     Other,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FeedbackShareTarget {
+    pub(crate) thread_id: ThreadId,
+    pub(crate) turn_id: String,
+    pub(crate) share: codex_app_server_protocol::FeedbackModelRequestShare,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum FeedbackDestination {
-    OpenAi,
+    OpenAi(Option<FeedbackShareTarget>),
     LocalZip,
 }
 

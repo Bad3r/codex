@@ -256,6 +256,7 @@ use wiremock::ResponseTemplate;
 use uuid::Uuid;
 
 use codex_protocol::mcp::CallToolResult as McpCallToolResult;
+use codex_rollout::RolloutImageMode;
 use pretty_assertions::assert_eq;
 use serde::Deserialize;
 use serde_json::json;
@@ -1547,12 +1548,6 @@ async fn danger_full_access_tool_attempts_do_not_enforce_managed_network() -> an
                 tty: false,
                 proposed_execpolicy_amendment: None,
             })
-        }
-    }
-
-    impl crate::tools::sandboxing::Sandboxable for ProbeToolRuntime {
-        fn sandbox_preference(&self) -> codex_sandboxing::SandboxablePreference {
-            codex_sandboxing::SandboxablePreference::Auto
         }
     }
 
@@ -2974,13 +2969,13 @@ async fn prepares_image_failures_before_history_insertion() {
                 },
                 FunctionCallOutputContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: "data:image/png;base64,%%%".to_string(),
+                        image_url: Arc::from("data:image/png;base64,%%%"),
                     },
                     detail: Some(ImageDetail::High),
                 },
                 FunctionCallOutputContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: "https://example.com/image.png".to_string(),
+                        image_url: Arc::from("https://example.com/image.png"),
                     },
                     detail: Some(ImageDetail::High),
                 },
@@ -3049,13 +3044,13 @@ async fn prepares_resumed_history_before_installing_it() {
         content: vec![
             ContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: "data:image/png;base64,%%%".to_string(),
+                    image_url: Arc::from("data:image/png;base64,%%%"),
                 },
                 detail: Some(ImageDetail::High),
             },
             ContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: "https://example.com/image.png".to_string(),
+                    image_url: Arc::from("https://example.com/image.png"),
                 },
                 detail: Some(ImageDetail::High),
             },
@@ -4880,6 +4875,7 @@ async fn open_thread_persistence(session: &mut Session) -> PathBuf {
                 } else {
                     ThreadMemoryMode::Disabled
                 },
+                rollout_image_mode: RolloutImageMode::Inline,
             },
         },
     )
@@ -8724,6 +8720,7 @@ async fn shutdown_complete_does_not_append_to_thread_store_after_shutdown() {
                 } else {
                     ThreadMemoryMode::Disabled
                 },
+                rollout_image_mode: RolloutImageMode::Inline,
             },
         },
     )
@@ -8865,6 +8862,7 @@ async fn submission_loop_channel_close_runs_full_thread_teardown() -> anyhow::Re
                 } else {
                     ThreadMemoryMode::Disabled
                 },
+                rollout_image_mode: RolloutImageMode::Inline,
             },
         },
     )
@@ -11857,6 +11855,7 @@ async fn attach_in_memory_thread_store(
                 } else {
                     ThreadMemoryMode::Disabled
                 },
+                rollout_image_mode: RolloutImageMode::Inline,
             },
         },
     )
@@ -12667,7 +12666,7 @@ async fn task_finish_emits_turn_item_lifecycle_for_leftover_pending_user_input()
         },
         UserInput::Image {
             image: ImageReference::Inline {
-                image_url: image_url.clone(),
+                image_url: Arc::from(image_url.as_str()),
             },
             detail: Some(ImageDetail::High),
         },
@@ -12703,7 +12702,7 @@ async fn task_finish_emits_turn_item_lifecycle_for_leftover_pending_user_input()
             },
             ContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: image_url.clone(),
+                    image_url: Arc::from(image_url.as_str()),
                 },
                 detail: Some(ImageDetail::Original),
             },
@@ -12761,7 +12760,7 @@ async fn task_finish_emits_turn_item_lifecycle_for_leftover_pending_user_input()
             local_images,
             ..
         }) if message == "late pending input"
-            && images == Some(vec![image_url])
+            && images == Some(vec![Arc::from(image_url)])
             && text_elements == vec![text_element]
             && local_images.is_empty()
     ));

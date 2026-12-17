@@ -34,6 +34,7 @@ pub use feature_configs::GuardianV3ConfigToml;
 pub use feature_configs::GuardianV3HousekeeperBatchLimit;
 pub use feature_configs::GuardianV3HousekeeperConfigToml;
 pub use feature_configs::GuardianV3ReviewerConfigToml;
+pub use feature_configs::GuardianV3ShadowVariantSplit;
 pub use feature_configs::MultiAgentV2ConfigToml;
 pub use feature_configs::NetworkProxyConfigToml;
 pub use feature_configs::NetworkProxyDomainPermissionToml;
@@ -263,6 +264,9 @@ pub enum Feature {
     LocalThreadStoreCompression,
     /// Removed compatibility flag; local_thread_store_compression controls all rollout files.
     LocalThreadStoreSharedCompression,
+    /// Gate new blob writes until the app and TUI have adopted the shared history reader.
+    /// Reading existing references must work even when this is disabled.
+    RolloutImageBlobs,
     /// Migrate legacy local rollout files to paginated history in the background.
     BackgroundPaginatedRolloutMigration,
     /// Enroll paginated local threads in canonical realtime frame history.
@@ -362,8 +366,6 @@ pub enum Feature {
     IncrementalTools,
     /// Publish incremental tool declarations on regular Amazon Bedrock Responses.
     IncrementalToolsLegacy,
-    /// Publish incremental tool declarations on regular GCP Responses.
-    IncrementalToolsLegacyGcp,
     /// Suppress the model ID announcement in incremental context after a model switch.
     SuppressModelChangeAnnouncements,
     /// Preserve inherited tool declarations in MCP-disabled prediction forks.
@@ -1087,7 +1089,11 @@ pub struct FeaturesToml {
         deserialize_with = "feature_configs::deserialize_guardian_v2_feature"
     )]
     pub guardianv2: Option<FeatureToml<GuardianV2ConfigToml>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "feature_configs::deserialize_guardian_v3_feature"
+    )]
     pub guardianv3: Option<FeatureToml<GuardianV3ConfigToml>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multi_agent_v2: Option<FeatureToml<MultiAgentV2ConfigToml>>,
@@ -1284,8 +1290,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         id: Feature::StatsigGates,
         audience: Audience::General,
         key: "statsig_gates",
-        stage: Stage::UnderDevelopment,
-        default_enabled: false,
+        stage: Stage::Stable,
+        // CI shares one binary across tests. Only statsig_startup opts into the fixture key.
+        default_enabled: match option_env!("CODEX_BUNDLED_STATSIG_CLIENT_KEY") {
+            Some(key) => !matches!(key.as_bytes(), b"" | b"client-launch-fixture"),
+            None => false,
+        },
     },
     FeatureSpec {
         id: Feature::DaemonAutoStart,
@@ -1759,6 +1769,13 @@ pub const FEATURES: &[FeatureSpec] = &[
         audience: Audience::General,
         key: "local_thread_store_shared_compression",
         stage: Stage::Removed,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::RolloutImageBlobs,
+        audience: Audience::General,
+        key: "rollout_image_blobs",
+        stage: Stage::UnderDevelopment,
         default_enabled: false,
     },
     FeatureSpec {
@@ -2239,13 +2256,6 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: true,
     },
     FeatureSpec {
-        id: Feature::IncrementalToolsLegacyGcp,
-        audience: Audience::General,
-        key: "incremental_tools_legacy_gcp",
-        stage: Stage::Stable,
-        default_enabled: true,
-    },
-    FeatureSpec {
         id: Feature::SuppressModelChangeAnnouncements,
         audience: Audience::General,
         key: "suppress_model_change_announcements",
@@ -2263,8 +2273,8 @@ pub const FEATURES: &[FeatureSpec] = &[
         id: Feature::IncrementalExecTools,
         audience: Audience::General,
         key: "incremental_exec_tools",
-        stage: Stage::UnderDevelopment,
-        default_enabled: false,
+        stage: Stage::Stable,
+        default_enabled: true,
     },
     FeatureSpec {
         id: Feature::NonPrefixedMcpToolNames,

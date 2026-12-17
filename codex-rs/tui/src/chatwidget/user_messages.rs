@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use std::ops::Deref;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::bottom_pane::CommandPrefixHandling;
 use crate::bottom_pane::LocalImageAttachment;
@@ -40,7 +41,7 @@ pub(crate) struct UserMessage {
     ///
     /// Unlike `local_images`, these are not created by TUI image attach/paste
     /// flows. The TUI can restore and remove them while editing/backtracking.
-    pub(crate) remote_image_urls: Vec<String>,
+    pub(crate) remote_image_urls: Vec<Arc<str>>,
     pub(crate) text_elements: Vec<TextElement>,
     pub(crate) mention_bindings: Vec<MentionBinding>,
 }
@@ -184,7 +185,7 @@ pub(super) struct ThreadComposerState {
     pub(super) command_prefix: CommandPrefixHandling,
     pub(super) disconnected_command: Option<crate::bottom_pane::DisconnectedCommandState>,
     pub(super) local_images: Vec<LocalImageAttachment>,
-    pub(super) remote_image_urls: Vec<String>,
+    pub(super) remote_image_urls: Vec<Arc<str>>,
     pub(super) text_elements: Vec<TextElement>,
     pub(super) mention_bindings: Vec<MentionBinding>,
     pub(super) pending_pastes: Vec<(String, String)>,
@@ -560,7 +561,7 @@ pub(super) fn user_message_for_restore(
             ..message
         },
         UserMessageHistoryRecord::Override(_) | UserMessageHistoryRecord::UserMessageText => {
-            if let Some(text) = crate::async_question_reply::display_text(&message.text) {
+            if let Some(text) = crate::async_question_reply::editable_text(&message.text) {
                 message.text = text;
                 message.text_elements.clear();
             }
@@ -658,9 +659,16 @@ pub(crate) struct UserMessageDisplay {
     pub(crate) message: String,
     // Keep distinct replies distinct when their visible question and answer text match.
     pub(super) replies: Vec<crate::async_question_reply::AsyncQuestionReply>,
-    pub(crate) remote_image_urls: Vec<String>,
+    pub(crate) remote_image_urls: Vec<Arc<str>>,
     pub(crate) local_images: Vec<PathBuf>,
     pub(crate) text_elements: Vec<TextElement>,
+}
+
+impl UserMessageDisplay {
+    pub(crate) fn editable_reply_text(&self) -> Option<String> {
+        (!self.replies.is_empty())
+            .then(|| crate::async_question_reply::editable_replies(&self.replies))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -988,7 +996,7 @@ impl ChatWidget {
         message: String,
         text_elements: Vec<TextElement>,
         local_images: Vec<PathBuf>,
-        remote_image_urls: Vec<String>,
+        remote_image_urls: Vec<Arc<str>>,
     ) -> UserMessageDisplay {
         let replies = crate::async_question_reply::parse(&message);
         let (message, prompt_request_offset) =

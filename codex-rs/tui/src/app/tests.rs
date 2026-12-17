@@ -9179,7 +9179,6 @@ async fn make_test_app() -> Box<App> {
         runtime_working_directory_override: None,
         local_settings: crate::test_support::client_settings(&config),
         config,
-        state_db: None,
         cli_kv_overrides: Vec::new(),
         harness_overrides: ConfigOverrides::default(),
         loader_overrides: LoaderOverrides::without_managed_config_for_tests(),
@@ -9293,7 +9292,6 @@ pub(super) async fn make_test_app_with_channels() -> (
             runtime_working_directory_override: None,
             local_settings: crate::test_support::client_settings(&config),
             config,
-            state_db: None,
             cli_kv_overrides: Vec::new(),
             harness_overrides: ConfigOverrides::default(),
             loader_overrides: LoaderOverrides::without_managed_config_for_tests(),
@@ -9641,8 +9639,8 @@ async fn set_thread_goal_draft_materializes_long_objective_and_confirms_before_p
                 path: image_path,
             }],
             remote_image_urls: vec![
-                "https://example.com/first.png".to_string(),
-                "https://example.com/second.png".to_string(),
+                "https://example.com/first.png".into(),
+                "https://example.com/second.png".into(),
             ],
         },
         crate::app_event::ThreadGoalSetMode::ReplaceExisting,
@@ -10539,7 +10537,7 @@ async fn feedback_submission_stages_logs_cleans_up_and_emits_error_history_cell(
             /*reason*/ None,
             /*turn_id*/ None,
             if include_logs { SessionLogs } else { NoteOnly },
-            crate::app_event::FeedbackDestination::OpenAi,
+            &crate::app_event::FeedbackDestination::OpenAi(None),
         );
         // Reject before network upload, after the client has staged its diagnostics.
         params.thread_id = Some("invalid-thread-id".into());
@@ -10551,7 +10549,7 @@ async fn feedback_submission_stages_logs_cleans_up_and_emits_error_history_cell(
             params,
             app.feedback.clone(),
             Arc::new(home.path().to_owned().into()),
-            crate::app_event::FeedbackDestination::OpenAi,
+            crate::app_event::FeedbackDestination::OpenAi(None),
         )
         .await
         .unwrap_err();
@@ -10562,7 +10560,10 @@ async fn feedback_submission_stages_logs_cleans_up_and_emits_error_history_cell(
             .iter()
             .find(|r| r.method == "feedback/upload")
             .unwrap();
-        let upload: FeedbackUploadParams = serde_json::from_value(upload.params.clone().unwrap())?;
+        let upload: codex_app_server_protocol::FeedbackUploadParams =
+            serde_json::from_value(upload.params.clone().unwrap())?;
+        assert_eq!(upload.model_request_share, None);
+        let upload = upload.feedback;
         if include_logs && !staging_fails {
             let data = |i: usize| STANDARD.decode(writes[i]["dataBase64"].as_str().unwrap());
             assert_eq!(data(0)?, expected_logs.as_bytes());
@@ -10642,7 +10643,7 @@ async fn local_feedback_saves_a_zip_with_only_consented_logs_and_never_uploads()
             Some("Review before sharing".into()),
             /*turn_id*/ None,
             if include_logs { SessionLogs } else { NoteOnly },
-            FeedbackDestination::LocalZip,
+            &FeedbackDestination::LocalZip,
         );
         feedback_upload::deliver_feedback(
             server.request_handle(),
@@ -10930,7 +10931,7 @@ async fn backtrack_selection_preserves_selected_prompt_and_requests_branch() {
     let user_cell = |text: &str,
                      text_elements: Vec<TextElement>,
                      local_image_paths: Vec<PathBuf>,
-                     remote_image_urls: Vec<String>|
+                     remote_image_urls: Vec<Arc<str>>|
      -> Arc<dyn HistoryCell> {
         Arc::new(UserHistoryCell {
             presentation: Default::default(),
@@ -11011,7 +11012,7 @@ async fn backtrack_selection_preserves_selected_prompt_and_requests_branch() {
             &edited_text,
             edited_text_elements.clone(),
             edited_local_image_paths.clone(),
-            vec!["https://example.com/backtrack.png".to_string()],
+            vec![Arc::from("https://example.com/backtrack.png")],
         ),
         agent_cell("answer edited"),
     ];
@@ -11068,7 +11069,7 @@ async fn backtrack_selection_preserves_selected_prompt_and_requests_branch() {
                 placeholder: placeholder.to_string(),
                 path: edited_local_image_paths[0].clone(),
             }],
-            remote_image_urls: vec!["https://example.com/backtrack.png".to_string()],
+            remote_image_urls: vec![Arc::from("https://example.com/backtrack.png")],
             text_elements: edited_text_elements,
             mention_bindings: Vec::new(),
         },
@@ -11220,7 +11221,6 @@ async fn in_app_resume_session_cwd_without_metadata_is_non_fatal() -> Result<()>
         app.config.codex_home.join("config.toml"),
         "[tui]\nresume_cwd = \"session\"\n",
     )?;
-    app.state_db = None;
     let active_thread_id = app.chat_widget.thread_id();
     app.chat_widget.insert_str("keep this draft");
     let mut app_server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
@@ -11514,7 +11514,6 @@ async fn in_app_resume_uses_configured_or_explicit_cwd() -> Result<()> {
                     &crate::AppServerTarget::Embedded,
                     Vec::new(),
                     LoaderOverrides::without_managed_config_for_tests(),
-                    /*state_db*/ None,
                     Arc::clone(&environment_manager),
                 )
                 .await?,
@@ -11682,23 +11681,18 @@ async fn remembered_current_cwd_stays_at_launch_across_in_app_resumes() -> Resul
             history_mode: None,
         });
     }
-    let state_db =
-        crate::init_state_db_for_app_server_target(&config, &crate::AppServerTarget::Embedded)
-            .await?;
     let mut app_server = Box::pin(crate::start_app_server_for_picker(
         backend_id,
         &config,
         &crate::AppServerTarget::Embedded,
         Vec::new(),
         LoaderOverrides::without_managed_config_for_tests(),
-        state_db.clone(),
         Arc::new(EnvironmentManager::default_for_tests()),
     ))
     .await?;
     let (mut app, _app_event_rx, _op_rx) = Box::pin(make_test_app_with_channels()).await;
     app.config = config;
     app.launch_cwd = launch_cwd.clone();
-    app.state_db = state_db;
     app.configure_test_session_quiet(test_thread_session(ThreadId::new(), active_cwd));
     let mut tui = crate::tui::test_support::make_test_tui()?;
 
@@ -11758,13 +11752,13 @@ async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_place_scenario
         (
             "turn-2",
             "selected prompt [Image #1]",
-            Some(vec!["https://example.com/backtrack.png".to_string()]),
+            Some(vec![Arc::from("https://example.com/backtrack.png")]),
             vec![PathBuf::from("/tmp/fake-image.png")],
         ),
         (
             "turn-3",
             "selected prompt [Image #1]",
-            Some(vec!["https://example.com/backtrack.png".to_string()]),
+            Some(vec![Arc::from("https://example.com/backtrack.png")]),
             vec![PathBuf::from("/tmp/fake-image.png")],
         ),
     ] {
@@ -11962,7 +11956,7 @@ async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_place_scenario
             placeholder: "[Image #1]".to_string(),
             path: PathBuf::from("/tmp/fake-image.png"),
         }],
-        remote_image_urls: vec!["https://example.com/backtrack.png".to_string()],
+        remote_image_urls: vec![Arc::from("https://example.com/backtrack.png")],
         text_elements: Vec::new(),
         mention_bindings: Vec::new(),
     };

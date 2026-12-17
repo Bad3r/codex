@@ -1194,9 +1194,6 @@ impl Session {
                     Arc::default()
                 }
             });
-        let prevent_root_enrollment = thread_extension_init
-            .remove::<crate::agent::helper_daybreak::PreventRootEnrollment>()
-            .is_some();
         let mcp_thread_init = thread_extension_init.clone();
         let thread_extension_data = codex_extension_api::ExtensionData::new_with_init(
             thread_id.to_string(),
@@ -1213,21 +1210,6 @@ impl Session {
                     required,
                 )),
             );
-        }
-        // Native children receive their enrollment at spawn. A cold resume or durable fork
-        // has no live attachment, even when the rollout is enabled at startup.
-        if matches!(
-            &initial_history,
-            InitialHistory::New | InitialHistory::Cleared
-        ) && !session_source.is_non_root_agent()
-            && config.features.enabled(Feature::DaybreakProgramPropagation)
-            && (!prevent_root_enrollment
-                || config
-                    .features
-                    .required_value(Feature::DaybreakProgramPropagation)
-                    == Some(true))
-        {
-            thread_extension_data.insert(crate::agent::helper_daybreak::Enrollment::Root);
         }
         let guardian_evidence = Arc::new(crate::context::GuardianReviewEvidence::new(
             config.guardian_async_context_budgeting(),
@@ -1818,6 +1800,11 @@ impl Session {
             // Restore a provided effort baseline before startup prewarm can establish a new one.
             if let Some(pin) = thread_extension_data.remove::<ReasoningEffortPin>() {
                 state.reasoning_effort_pin = pin.as_ref().clone();
+            } else if matches!(initial_history, InitialHistory::Forked(_))
+                && (session_configuration.session_source.parent_thread_id().is_some()
+                    || inherited_session_id.is_some())
+            {
+                state.reasoning_effort_pin = ReasoningEffortPin::UseFirstRequest;
             }
             state.active_disabled_plugin_ids = session_configuration.disabled_plugin_ids.clone();
             let managed_network_requirements_configured =

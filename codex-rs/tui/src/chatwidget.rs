@@ -1057,7 +1057,11 @@ impl ChatWidget {
         }
     }
 
-    pub(crate) fn open_feedback(&mut self, mode: crate::ThreadParamsMode) {
+    pub(crate) fn open_feedback(
+        &mut self,
+        mode: crate::ThreadParamsMode,
+        share: Option<crate::app_event::FeedbackShareTarget>,
+    ) {
         use crate::ThreadParamsMode;
         let unavailable = match mode {
             ThreadParamsMode::Remote | ThreadParamsMode::Cloud if !self.config.feedback_enabled => {
@@ -1067,9 +1071,8 @@ impl ChatWidget {
                 "Open a Cloud thread to send feedback."
             }
             _ => {
-                return self.show_selection_view(crate::bottom_pane::feedback_selection_params(
-                    self.app_event_tx.clone(),
-                ));
+                return self
+                    .show_selection_view(crate::bottom_pane::feedback_selection_params(share));
             }
         };
         self.add_info_message(unavailable.to_string(), /*hint*/ None);
@@ -1079,10 +1082,11 @@ impl ChatWidget {
         &mut self,
         category: crate::app_event::FeedbackCategory,
         consent: crate::app_event::FeedbackConsent,
+        share: Option<crate::app_event::FeedbackShareTarget>,
         feedback_audience: crate::bottom_pane::FeedbackAudience,
         can_save: bool,
     ) {
-        let view = crate::bottom_pane::FeedbackNoteView::new(
+        let mut view = crate::bottom_pane::FeedbackNoteView::new(
             category,
             self.turn_lifecycle.last_turn_id.clone(),
             self.app_event_tx.clone(),
@@ -1090,6 +1094,7 @@ impl ChatWidget {
             self.config.feedback_enabled.then_some(feedback_audience),
             can_save,
         );
+        view.share = share;
         self.bottom_pane.show_view(Box::new(view));
         self.request_redraw();
     }
@@ -1110,6 +1115,7 @@ impl ChatWidget {
         let request_thread_id = match request {
             ResolvedAppServerRequest::ExecApproval { thread_id, .. }
             | ResolvedAppServerRequest::FileChangeApproval { thread_id, .. }
+            | ResolvedAppServerRequest::AppSignIn { thread_id, .. }
             | ResolvedAppServerRequest::PermissionsApproval { thread_id, .. } => {
                 Some(thread_id.as_str())
             }
@@ -1132,6 +1138,7 @@ impl ChatWidget {
 
     pub(crate) fn open_feedback_consent(
         &mut self,
+        share: Option<crate::app_event::FeedbackShareTarget>,
         category: crate::app_event::FeedbackCategory,
         mode: crate::ThreadParamsMode,
     ) {
@@ -1147,7 +1154,7 @@ impl ChatWidget {
                 );
                 self.show_bottom_pane_view(Box::new(view));
             } else {
-                self.open_feedback(mode);
+                self.open_feedback(mode, /*share*/ None);
             }
             return;
         }
@@ -1161,7 +1168,7 @@ impl ChatWidget {
         #[cfg(not(target_os = "windows"))]
         let include_windows_sandbox_log = false;
         let params = crate::bottom_pane::feedback_consent_params(
-            self.app_event_tx.clone(),
+            share,
             category,
             self.current_rollout_path.clone(),
             self.thread_id
@@ -1479,7 +1486,9 @@ impl ChatWidget {
             let (mention_bindings, text_elements) = recalled_mentions(items);
             self.bottom_pane
                 .record_replayed_user_message_history(HistoryEntry {
-                    text: display.message.clone(),
+                    text: display
+                        .editable_reply_text()
+                        .unwrap_or_else(|| display.message.clone()),
                     text_elements,
                     local_image_paths: display.local_images.clone(),
                     remote_image_urls: display.remote_image_urls.clone(),
@@ -1957,16 +1966,16 @@ impl ChatWidget {
         self.bottom_pane.insert_str(text);
     }
 
-    pub(crate) fn set_remote_image_urls(&mut self, remote_image_urls: Vec<String>) {
+    pub(crate) fn set_remote_image_urls(&mut self, remote_image_urls: Vec<Arc<str>>) {
         self.bottom_pane.set_remote_image_urls(remote_image_urls);
     }
 
-    fn take_remote_image_urls(&mut self) -> Vec<String> {
+    fn take_remote_image_urls(&mut self) -> Vec<Arc<str>> {
         self.bottom_pane.take_remote_image_urls()
     }
 
     #[cfg(test)]
-    pub(crate) fn remote_image_urls(&self) -> Vec<String> {
+    pub(crate) fn remote_image_urls(&self) -> Vec<Arc<str>> {
         self.bottom_pane.remote_image_urls()
     }
 
@@ -1989,7 +1998,7 @@ impl ChatWidget {
 
     /// Keep stale input blocked while a pending terminal drain defers the frame.
     pub(crate) fn begin_prompt_draw(&mut self) {
-        self.bottom_pane.archive_prompt_needs_redraw = false;
+        self.bottom_pane.begin_prompt_draw();
     }
 
     pub(crate) fn show_esc_backtrack_hint(&mut self) {
@@ -2035,7 +2044,6 @@ impl ChatWidget {
         }
         match &self.codex_op_target {
             CodexOpTarget::Direct(codex_op_tx) => {
-                crate::session_log::log_outbound_op(&op);
                 let is_review = op.is_review();
                 if let Err(e) = codex_op_tx.send(op) {
                     tracing::error!("failed to submit op: {e}");

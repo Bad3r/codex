@@ -7740,7 +7740,7 @@ async fn code_mode_node_repl_screenshots_can_be_captured_without_guardian_transc
         evidence.images(),
         vec![ContentItem::InputImage {
             image: ImageReference::Inline {
-                image_url: SCREENSHOT.to_owned()
+                image_url: Arc::from(SCREENSHOT)
             },
             detail: Some(ImageDetail::Low),
         }]
@@ -9354,10 +9354,11 @@ async fn code_mode_search_normalizes_and_calls_deferred_dynamic_tools(
                             name: "hidden-dynamic-tool".to_string(),
                             description: "A hidden dynamic tool.".to_string(),
                             input_schema: serde_json::json!({
-                                    "type": "object",
-                                    "properties": {
-                                        "city": { "type": "string" }
-                                    },
+                                "type": "object",
+                                "properties": {
+                                    "city": { "type": "string" },
+                                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                                },
                                 "required": ["city"],
                                 "additionalProperties": false,
                             }),
@@ -9528,6 +9529,10 @@ text(
         }
     );
     assert_eq!(
+        loaded["tools"][0]["parameters"]["properties"]["limit"],
+        serde_json::json!({"type": "integer"})
+    );
+    assert_eq!(
         loaded["tools"][0]["description"],
         if namespace == "functions" {
             "Function guidance.\n\nA hidden dynamic tool."
@@ -9551,6 +9556,7 @@ text(
                     && description.contains("A hidden dynamic tool.")
                     && description.contains("declare const tools:")
                     && description.contains(&format!("{code_mode_name}(args:"))
+                    && description.contains("limit?: number /* minimum: 1, maximum: 100 */")
             })
     );
 

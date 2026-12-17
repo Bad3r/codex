@@ -159,6 +159,7 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use test_case::test_case;
@@ -198,7 +199,7 @@ enum GoalThread {
     SwitchedAccount,
 }
 
-#[test_case(true, GoalThread::Updated, Some(&[Standard, DaybreakBlue]), Some(true), Some(Standard); "live thread excluded from propagation")]
+#[test_case(true, GoalThread::Updated, Some(&[Standard, DaybreakBlue]), Some(true), Some(Standard); "live thread")]
 #[test_case(true, GoalThread::Resumed, Some(&[Standard, DaybreakBlue]), Some(false), Some(Standard); "resumed thread")]
 #[test_case(true, GoalThread::ResumedApiKey, Some(&[Standard, DaybreakBlue]), Some(false), Some(Standard); "resumed API key thread")]
 #[test_case(true, GoalThread::SwitchedAccount, Some(&[Standard, DaybreakBlue]), Some(true), Some(Standard); "saved off after an account switch")]
@@ -294,7 +295,10 @@ enable_request_compression = false
         })
         .await?
         .thread;
-    assert_eq!(thread.daybreak_program_propagation_enrolled, Some(false));
+    assert_eq!(
+        thread.daybreak_program_propagation_enrolled,
+        Some(propagation)
+    );
 
     let mut goal_params =
         json!({"threadId": thread.id, "objective": "Original goal", "tokenBudget": 100});
@@ -322,7 +326,7 @@ enable_request_compression = false
                 timeout(DEFAULT_READ_TIMEOUT, app.read_response(request)).await??;
             assert_eq!(
                 resumed.thread.daybreak_program_propagation_enrolled,
-                Some(false)
+                Some(propagation)
             );
             assert_eq!(resumed.thread.daybreak_enabled, initial_choice);
         }
@@ -3323,7 +3327,7 @@ async fn thread_resume_redacts_payloads_for_chatgpt_remote_clients() -> Result<(
                 if matches!(
                     &item.image,
                     GeneratedImageRef::Inline { result }
-                        if result == "base64-image-result"
+                        if result.as_ref() == "base64-image-result"
                 )
                     && item.revised_prompt.as_deref() == Some("secret revised prompt")
         )),
@@ -3434,7 +3438,7 @@ fn append_resume_redaction_history(
             status: "completed".to_string(),
             revised_prompt: Some("secret revised prompt".to_string()),
             image: GeneratedImageRef::Inline {
-                result: "base64-image-result".to_string(),
+                result: Arc::from("base64-image-result"),
             },
             transparent_background: None,
             failure: None,

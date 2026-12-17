@@ -323,7 +323,6 @@ impl App {
         screen_size: Size,
         preserve_pet: bool,
     ) -> Result<Rect> {
-        self.agents_overview.view().rendered_threads.clear();
         self.transcript_view.image_protocol = self.prepare_frame_images(tui);
         if self.chat_widget.dot_room.is_some() {
             // Dot pixels come from the TUI even with a remote executor.
@@ -1497,7 +1496,9 @@ impl App {
                     self.can_scroll_without_refresh()
                 }
             };
-            if mouse.kind != MouseEventKind::Moved && !wheel_ready {
+            let view = &self.transcript_view;
+            let painted_press = view.press_uses_painted_rows(*mouse, /*focusing*/ false);
+            if mouse.kind != MouseEventKind::Moved && !wheel_ready && !painted_press {
                 self.refresh_owned_transcript(tui)?;
             }
             if self

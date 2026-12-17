@@ -233,6 +233,9 @@ mod guardian_async_elastic;
 #[path = "scenarios_guardian_sender_context.rs"]
 mod guardian_sender_context;
 
+#[path = "scenarios_guardian_shadow.rs"]
+mod guardian_shadow;
+
 #[path = "scenarios_guardian_direct_review.rs"]
 pub(super) mod guardian_direct_review;
 
@@ -1817,7 +1820,7 @@ async fn astra_kickoff_with_skills_plugins_and_remote_compaction() -> Result<()>
             text("Check the final kickoff brief and attached sketch with $final-check and $calendar:agenda."),
             UserInput::Image {
                 image: ImageReference::Inline {
-                    image_url: format!("data:image/png;base64,{ONE_PIXEL_PNG_BASE64}"),
+                    image_url: Arc::from(format!("data:image/png;base64,{ONE_PIXEL_PNG_BASE64}")),
                 },
                 detail: None,
             },
@@ -5138,6 +5141,7 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
                         item,
                         annotations: codex_protocol::turn_input::ResponseItemAnnotations {
                             retain: true,
+                            kind: None,
                         },
                     },
                 )
@@ -5897,7 +5901,7 @@ async fn async_compaction_reuses_pending_work(
         test.codex.start_or_steer_turn(TurnInputRequest::new(TurnInput::AnnotatedResponseItem(
             codex_protocol::turn_input::AnnotatedResponseItem {
                 item: serde_json::from_value(json!({"type": "function_call_output", "name": "send_message_to_thread", "namespace": "codex_app", "output": retained_output}))?,
-                annotations: codex_protocol::turn_input::ResponseItemAnnotations { retain: true },
+                annotations: codex_protocol::turn_input::ResponseItemAnnotations { retain: true, kind: None },
             },
         ))).await?;
     } else {

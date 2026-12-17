@@ -1312,10 +1312,17 @@ impl App {
                     && self.conversation_focus_available(tui)
                 {
                     let size = tui.prepare_draw_size()?;
-                    if side_pane::layout(self, tui, size.into()).is_some_and(|panes| panes.passive_thread == peer) {
+                    if let Some(panes) = side_pane::layout(self, tui, size.into()).filter(|panes| panes.passive_thread == peer) {
                         if let Some(cursor) = draft_cursor {
                             // The editor can reflow during the slide. Keep the original text position.
                             self.chat_widget.set_composer_cursor(cursor);
+                        } else if panes.focused == area && self.transcript_view.press_uses_painted_rows(press, /*focusing*/ true) {
+                            if press.modifiers.is_empty() && self.transcript_view.disclosure_hover_area((press.column, press.row).into()).is_some() {
+                                self.sync_owned_transcript(area.width);
+                            }
+                            if self.handle_passive_transcript_event(tui, app_server, thread_id, &TuiEvent::Mouse(press)) {
+                                return Ok(AppRunControl::Continue);
+                            }
                         }
                         self.refresh_owned_transcript(tui)?;
                         if draft_cursor.is_some() {
@@ -1800,10 +1807,11 @@ impl App {
                         elicitation_target: None,
                     });
             }
-            AppEvent::AccountEmailLoaded { request_id, email, workspace, plan_type } => {
+            AppEvent::AccountEmailLoaded { request_id, email, workspace, plan_type, chatgpt_identity } => {
                 if let Some(request) = self.account_email_request_id.take_if(|r| r.id == request_id)
                     && request.backend_id == app_server.backend_id()
                 {
+                    app_server.chatgpt_identity = chatgpt_identity;
                     let selected = self.thread_views.current_key();
                     for (key, widget) in self.displayed_backend_editors(request.backend_id) {
                         if widget.quota_provider_id() == request.provider_id
@@ -3114,20 +3122,25 @@ impl App {
             AppEvent::ApplyPermissionShortcut { thread_id, selection } => {
                 self.apply_permission_shortcut(app_server, thread_id, selection).await;
             }
-            AppEvent::OpenFeedback => self.chat_widget.open_feedback(app_server.thread_params_mode()),
+            AppEvent::OpenFeedback => {
+                let share = self.feedback_share_target(app_server).await;
+                self.chat_widget.open_feedback(app_server.thread_params_mode(), share);
+            }
             AppEvent::OpenFeedbackNote {
                 category,
                 consent,
+                share,
             } => {
                 self.thread_views.current_mut().chat_widget.open_feedback_note(
                     category,
                     consent,
+                    share,
                     self.feedback_audience,
                     !app_server.uses_remote_workspace(),
                 );
             }
-            AppEvent::OpenFeedbackConsent { category } => {
-                self.chat_widget.open_feedback_consent(category, app_server.thread_params_mode());
+            AppEvent::OpenFeedbackConsent { category, share } => {
+                self.chat_widget.open_feedback_consent(share, category, app_server.thread_params_mode());
             }
             AppEvent::SubmitFeedback {
                 category,

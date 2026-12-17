@@ -345,6 +345,7 @@ pub(crate) use self::permissions_menu::auto_review_available;
 pub(crate) use self::permissions_menu::cyber_model_approval_reviewer;
 mod backend_banners;
 mod compaction;
+mod gateway_organization_notice;
 mod luna_reserve_model;
 mod luna_reserve_return;
 mod security_setup;
@@ -1308,6 +1309,10 @@ impl ChatWidget {
         self.schedule_hook_timer_if_needed();
         self.tick_rate_limit_recovery_prompt(Instant::now());
         self.bottom_pane.pre_draw_tick();
+        // A settings save can close its picker between keypresses.
+        if self.input_queue.wait_for_picker && !self.has_active_modal() {
+            self.maybe_send_next_queued_input();
+        }
         self.flush_realtime_transcript_history();
         self.refresh_realtime_microphone_level();
         self.tick_ambient_pet();

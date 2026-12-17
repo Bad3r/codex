@@ -1152,9 +1152,11 @@ fn retired_feature_requirements_do_not_pin_configured_values(
     Ok(())
 }
 
-#[test_case::test_case("", ApprovalsReviewer::User; "workspace")]
+#[test_case::test_case("", ApprovalsReviewer::AutoReview; "workspace")]
 #[test_case::test_case("approval_policy = 'never'", ApprovalsReviewer::User; "never")]
 #[test_case::test_case("model_provider = 'ollama'", ApprovalsReviewer::User; "other_provider")]
+#[test_case::test_case("openai_base_url = 'https://example.test/v1'", ApprovalsReviewer::User; "custom_endpoint")]
+#[test_case::test_case("openai_base_url = 'https://api.openai.com/v1'", ApprovalsReviewer::AutoReview; "openai_endpoint")]
 #[test_case::test_case("approvals_reviewer = 'user'", ApprovalsReviewer::User; "explicit_manual")]
 #[test_case::test_case("[features]\nguardian_approval = false", ApprovalsReviewer::User; "disabled")]
 #[tokio::test]
@@ -1200,7 +1202,7 @@ async fn approvals_reviewer_stays_manual_outside_workspace_write(
 
 #[test_case::test_case("default_permissions = ':workspace'", "allowed_approvals_reviewers = ['user']", ApprovalsReviewer::User; "require_manual")]
 #[test_case::test_case("default_permissions = ':read-only'", "allowed_approvals_reviewers = ['guardian_subagent']", ApprovalsReviewer::AutoReview; "require_auto_review")]
-#[test_case::test_case("default_permissions = ':workspace'\napproval_policy = 'never'", "allowed_approval_policies = ['on-request']", ApprovalsReviewer::User; "effective_approval_policy")]
+#[test_case::test_case("default_permissions = ':workspace'\napproval_policy = 'never'", "allowed_approval_policies = ['on-request']", ApprovalsReviewer::AutoReview; "effective_approval_policy")]
 #[tokio::test]
 async fn approvals_reviewer_defaults_follow_requirements(
     contents: &str,
@@ -1512,6 +1514,7 @@ exporter = { otlp-http = { endpoint = "https://user.example/logs", protocol = "j
 trace_exporter = { otlp-grpc = { endpoint = "https://user.example:4317" } }
 metrics_exporter = "statsig"
 span_attributes = { "deployment.environment" = "user", machine = "laptop" }
+resource_attributes = { "deployment.team.name" = "user", machine = "laptop" }
 tracestate = { vendor = { tenant = "user", region = "us" }, other = { keep = "yes" } }
 "#,
     r#"
@@ -1523,6 +1526,7 @@ exporter = { otlp-http = { endpoint = "https://managed.example/logs", protocol =
 trace_exporter = "none"
 metrics_exporter = { otlp-grpc = { endpoint = "https://managed.example:4317" } }
 span_attributes = { "deployment.environment" = "production", team = "platform" }
+resource_attributes = { "deployment.team.name" = "platform", region = "us" }
 tracestate = { vendor = { tenant = "managed" }, managed = { required = "yes" } }
 "#,
     r#"
@@ -1534,6 +1538,7 @@ exporter = { otlp-http = { endpoint = "https://managed.example/logs", protocol =
 trace_exporter = "none"
 metrics_exporter = { otlp-grpc = { endpoint = "https://managed.example:4317" } }
 span_attributes = { "deployment.environment" = "production", machine = "laptop", team = "platform" }
+resource_attributes = { "deployment.team.name" = "platform", machine = "laptop", region = "us" }
 tracestate = { vendor = { tenant = "managed", region = "us" }, other = { keep = "yes" }, managed = { required = "yes" } }
 "#,
     true; "managed_exact_values_and_unmanaged_metadata"

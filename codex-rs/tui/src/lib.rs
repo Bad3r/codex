@@ -278,6 +278,7 @@ pub use update_action::DaemonUpdateSource;
 pub use update_action::UpdateAction;
 #[cfg(not(debug_assertions))]
 pub use update_action::get_update_action;
+mod gateway_organization_notice;
 mod update_prompt;
 mod update_versions;
 mod updates;
@@ -2069,6 +2070,7 @@ async fn run_ratatui_app(
             onboarding::DirectoryTrustOptions {
                 resumed_thread: resumed_thread.as_ref(),
                 cancel: Some(onboarding::TrustCancelAction::StartupOverview),
+                ..Default::default()
             },
             Some(&mut startup_draft),
         )

@@ -24,14 +24,14 @@ macro_rules! conversation_flags {
 impl ConversationFlag {
     conversation_flags! {
         "agents.enabled" => SUBAGENTS("--subagents or --no-subagents"),
-        "approvals_reviewer",
+        "approvals_reviewer" => APPROVALS_REVIEWER("--approvals-reviewer <VALUE>"),
         "memories.use_memories",
         "model",
         "model_reasoning_effort" => EFFORT("--effort <LEVEL>"),
         "model_reasoning_summary" => REASONING_SUMMARY("--reasoning-summary <VALUE>"),
         "model_verbosity" => VERBOSITY("--verbosity <VALUE>"),
-        "service_tier",
-        "web_search",
+        "service_tier" => SERVICE_TIER("--service-tier <TIER>"),
+        "web_search" => WEB_SEARCH("--web-search <MODE>"),
     }
 
     /// Call in supported contexts even when only the legacy override was supplied.

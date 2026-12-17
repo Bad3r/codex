@@ -103,6 +103,7 @@ fn exec_root_span_can_be_parented_from_trace_context() {
 #[test]
 fn builds_uncommitted_review_request() {
     let args = ReviewArgs {
+        new_conversation: Default::default(),
         uncommitted: true,
         base: None,
         commit: None,
@@ -122,6 +123,7 @@ fn builds_uncommitted_review_request() {
 #[test]
 fn builds_commit_review_request_with_title() {
     let args = ReviewArgs {
+        new_conversation: Default::default(),
         uncommitted: false,
         base: None,
         commit: Some("123456789".to_string()),
@@ -144,6 +146,7 @@ fn builds_commit_review_request_with_title() {
 #[test]
 fn builds_custom_review_request_trims_prompt() {
     let args = ReviewArgs {
+        new_conversation: Default::default(),
         uncommitted: false,
         base: None,
         commit: None,
@@ -374,6 +377,7 @@ async fn resume_lookup_model_providers_filters_only_last_lookup() {
     config.model_provider_id = "test-provider".to_string();
 
     let last_args = crate::cli::ResumeArgs {
+        prompt_options: Default::default(),
         session_id: None,
         last: true,
         all: false,
@@ -381,6 +385,7 @@ async fn resume_lookup_model_providers_filters_only_last_lookup() {
         prompt: None,
     };
     let named_args = crate::cli::ResumeArgs {
+        prompt_options: Default::default(),
         session_id: Some("named-session".to_string()),
         last: false,
         all: false,

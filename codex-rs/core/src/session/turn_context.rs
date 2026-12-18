@@ -1200,6 +1200,9 @@ impl Session {
         let available_models = models_manager.try_list_models().unwrap_or_default();
 
         let mut per_turn_config = per_turn_config;
+        if let Some(budget) = super::token_budget::model_defaults(&per_turn_config, model_info) {
+            super::token_budget::apply_model_defaults(&mut per_turn_config, budget);
+        }
         let use_model_token_budget_defaults = self.isolation != SessionIsolation::Explicit
             && per_turn_config.features.enabled(Feature::TokenBudget)
             && !has_explicit_settings(&per_turn_config);
@@ -1219,10 +1222,14 @@ impl Session {
             use_model_token_budget_defaults,
             model_info,
         );
-        if per_turn_config
+        let persistent = per_turn_config
             .features
-            .persistent_execution_enabled(step_settings.reasoning_effort())
-        {
+            .persistent_execution_enabled(step_settings.reasoning_effort());
+        let cost_defaults = per_turn_config.current_time_reminder.is_none()
+            && per_turn_config.rollout_budget.is_none()
+            && !session_configuration.root_capabilities_restricted
+            && super::time_reminder::persistent_cost_budget(&step_settings).is_some();
+        if persistent || cost_defaults {
             super::time_reminder::apply_persistent_defaults(&mut per_turn_config);
         }
         per_turn_config.service_tier = step_settings.service_tier.clone();
@@ -1269,6 +1276,9 @@ impl Session {
             session_configuration.turn_extension_init.clone(),
         ));
         extension_data.insert(skills_snapshot);
+        if cost_defaults {
+            extension_data.insert(super::time_reminder::DefaultCostCadence);
+        }
         TurnContext {
             sub_id,
             history_sequence_at_start: 0,

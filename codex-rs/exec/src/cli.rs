@@ -22,6 +22,9 @@ pub struct Cli {
     pub(crate) prompt_options: Box<PromptOptions>,
 
     #[command(flatten)]
+    pub(crate) memory: crate::conversation_options::MemoryOptions,
+
+    #[command(flatten)]
     pub(crate) new_conversation: crate::conversation_options::NewConversationOptions,
 
     #[command(flatten)]
@@ -222,13 +225,20 @@ fn mark_exec_global_args(cmd: clap::Command) -> clap::Command {
 #[derive(Debug, clap::Subcommand)]
 pub enum Command {
     /// Resume a previous session by id or pick the most recent with --last.
+    #[command(defer(hide_worktree))]
     Resume(ResumeArgs),
 
     /// Fork a previous session by id into a new session.
     Fork(ForkArgs),
 
     /// Run a code review against the current repository.
+    #[command(defer(hide_worktree))]
     Review(ReviewArgs),
+}
+
+// Defer until clap has inherited the global flag. Keep parsing it for the targeted errors.
+fn hide_worktree(cmd: clap::Command) -> clap::Command {
+    cmd.mut_arg("worktree", |arg| arg.hide(true))
 }
 
 #[derive(Args, Debug)]
@@ -363,6 +373,9 @@ impl FromArgMatches for ResumeArgs {
 
 #[derive(Args, Debug)]
 pub struct ReviewArgs {
+    #[command(flatten)]
+    pub(crate) memory: crate::conversation_options::MemoryOptions,
+
     #[command(flatten)]
     pub(crate) new_conversation: crate::conversation_options::NewConversationOptions,
 

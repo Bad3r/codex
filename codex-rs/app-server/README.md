@@ -53,6 +53,10 @@ The name claim is atomic. Child creation and verification each use a fresh
 path lookup, so an external rename can replace a real directory between
 operations. After a lost response, retrying can create a second directory.
 Clients may fall back when the host explicitly rejects the method as unknown.
+An error with `data.directoryClaimAttempted` set to `false` also confirms
+that the server never tried to claim a name. It may have created ancestors.
+Clients can retry in that case if they preserve the required path checks.
+Older servers omit this field. Its absence gives no assurance about the claim.
 
 # Rejoining a running thread
 
@@ -309,6 +313,15 @@ current default provider, against current managed provider requirements. If that
 complies, `model/list` returns JSON-RPC error `-32600` asking the client to restart Codex,
 and background refreshes skip the old endpoint. Requirement load failures also block these
 operations. Checks apply even when the catalog is cached.
+
+# MCP task progress
+
+While a turn waits for an MCP task, `item/mcpToolCall/progress` carries the latest
+`message`. Match its `threadId`, `turnId`, and `itemId` to the thread, turn, and
+`item.id` in `item/started` and update that item's status in place. Codex skips
+repeated status messages. Clear the item's progress when its result arrives in
+`item/completed`. On `turn/completed`, clear any remaining progress for that
+turn. An interrupted turn can end before an MCP call emits `item/completed`.
 
 # MCP App UI
 
@@ -1323,11 +1336,18 @@ Local provider definitions and `openai_base_url` cannot redirect an allowed
 provider. For ChatGPT routing, put any custom `chatgpt_base_url` in requirements.
 Each provider keeps its own authentication settings.
 
-With a managed `[gateway]`, Codex always includes the enrolled gateway and uses it
-by default. An omitted or empty list allows only that gateway. To offer other
-routes, put their IDs and definitions in the gateway's managed requirements.
-An explicit MDM list takes precedence over the server list. Cloud `config.toml`
-can set a default among approved providers. A required `model_provider` pins one.
+With a managed `[gateway]`, Codex always includes the enrolled gateway first.
+When MDM enrolls the gateway, Codex combines the provider IDs allowed by MDM
+and the gateway's effective managed requirements, in that order, without duplicates.
+An omitted or empty list grants no extra providers from that source. For example,
+MDM `[]` and server `["openai"]` allow both `gateway` and `openai`. If neither
+source adds a provider, only `gateway` is available. To require the gateway
+even when the server adds providers, pin `model_provider = "gateway"` in MDM.
+
+Without a pin, cloud `config.toml` can set a default among approved providers.
+If the user's saved choice is outside the allowlist, Codex uses the enrolled
+gateway without changing the saved choice. Explicit requests and resumed
+threads still require an approved provider.
 Switching providers leaves policy retrieval on the enrolled gateway.
 
 Clients can filter the complete list by `settings.type === "customGateway"`.

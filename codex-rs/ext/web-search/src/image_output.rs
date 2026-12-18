@@ -138,7 +138,7 @@ mod tests {
     fn image(image_url: &str) -> FunctionCallOutputContentItem {
         FunctionCallOutputContentItem::InputImage {
             image: ImageReference::Inline {
-                image_url: image_url.to_string(),
+                image_url: image_url.into(),
             },
             detail: Some(ImageDetail::High),
         }

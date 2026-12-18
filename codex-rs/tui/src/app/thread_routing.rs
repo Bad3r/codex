@@ -435,9 +435,8 @@ impl App {
                     approval,
                 )))
             }
-            ServerRequest::FileChangeRequestApproval { params, .. } => Some(
-                ThreadInteractiveRequest::Approval(ApprovalRequest::ApplyPatch(
-                    ApplyPatchApprovalRequest {
+            ServerRequest::FileChangeRequestApproval { params, .. } => {
+                let approval = ApplyPatchApprovalRequest {
                     thread_id,
                     thread_label,
                     id: params.item_id.clone(),
@@ -445,16 +444,16 @@ impl App {
                     cwd: self
                         .thread_cwd(thread_id)
                         .await
-                        .and_then(|cwd| cwd.to_abs_path().ok())
-                        .unwrap_or_else(|| self.config.cwd.clone()),
+                        .map(|cwd| cwd.to_path_buf()),
                     changes: self
                         .thread_file_change_changes(thread_id, &params.turn_id, &params.item_id)
                         .await
-                        .map(crate::app_server_approval_conversions::file_update_changes_to_display)
                         .unwrap_or_default(),
-                    },
-                )),
-            ),
+                };
+                Some(ThreadInteractiveRequest::Approval(
+                    ApprovalRequest::ApplyPatch(approval),
+                ))
+            }
             ServerRequest::McpServerElicitationRequest { request_id, params } => {
                 if let Some(params) = AppLinkViewParams::from_url_app_server_request(
                     thread_id,
@@ -529,7 +528,9 @@ impl App {
                     request_id.clone(),
                     params.clone(),
                 )?;
-                Some(ThreadInteractiveRequest::Approval(ApprovalRequest::Permissions(request)))
+                Some(ThreadInteractiveRequest::Approval(
+                    ApprovalRequest::Permissions(request),
+                ))
             }
             _ => None,
         })
@@ -572,7 +573,7 @@ impl App {
         self.chat_widget
             .add_to_history(history_cell::new_patch_event(
                 request.changes.clone(),
-                &request.cwd,
+                request.cwd.as_deref().unwrap_or_else(|| Path::new("")),
             ));
     }
 

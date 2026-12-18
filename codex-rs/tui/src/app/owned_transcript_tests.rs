@@ -543,6 +543,7 @@ async fn owned_transcript_reserves_a_row_above_the_composer() -> Result<()> {
             app.transcript_cells = vec![Arc::new(crate::history_cell::new_view_image_tool_call(
                 "detail-image".to_string(),
                 codex_utils_path_uri::LegacyAppPathString::from_string("assets/detail-image.png"),
+                /*owner*/ None,
             ))];
             app.open_transcript_overlay(&mut tui);
             assert!(app.overlay.is_none() && app.transcript_view.is_detailed());
@@ -855,7 +856,7 @@ async fn owned_details_keep_the_composer_cursor_and_screen() -> Result<()> {
     app.chat_widget
         .set_pet_image_support_for_tests(crate::pets::PetImageSupport::Supported(protocol));
     app.transcript_cells
-        .push(Arc::new(history_cell::new_image_generation_call(
+        .push(Arc::new(crate::test_support::image_generation_cell(
             "image-call".to_string(),
             "completed",
             Some("Preview".to_string()),
@@ -1426,8 +1427,7 @@ async fn inline_transcript_scroll_burst_moves_once_per_input_on_the_next_frame()
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     app.open_transcript_overlay(&mut tui);
-    app.handle_backtrack_overlay_event(&mut tui, &mut server, TuiEvent::Draw)
-        .await?;
+    app.handle_backtrack_overlay_event(&mut tui, &mut server, TuiEvent::Draw)?;
     let initial = row_containing(&tui, "line 30");
     for event in [
         // Already at the bottom, so this tick must not cancel a later upward tick.
@@ -1444,12 +1444,10 @@ async fn inline_transcript_scroll_burst_moves_once_per_input_on_the_next_frame()
         )),
         mouse(MouseEventKind::ScrollUp, /*column*/ 1, /*row*/ 1),
     ] {
-        app.handle_backtrack_overlay_event(&mut tui, &mut server, event)
-            .await?;
+        app.handle_backtrack_overlay_event(&mut tui, &mut server, event)?;
         assert_eq!(row_containing(&tui, "line 30"), initial);
     }
-    app.handle_backtrack_overlay_event(&mut tui, &mut server, TuiEvent::Draw)
-        .await?;
+    app.handle_backtrack_overlay_event(&mut tui, &mut server, TuiEvent::Draw)?;
     assert_eq!(row_containing(&tui, "line 30"), initial + 3);
 
     // Leaving prompt browsing restores a taller footer before the next frame.
@@ -1461,8 +1459,7 @@ async fn inline_transcript_scroll_burst_moves_once_per_input_on_the_next_frame()
         TuiEvent::Key(KeyCode::PageUp.into()),
         TuiEvent::Draw,
     ] {
-        app.handle_backtrack_overlay_event(&mut tui, &mut server, event)
-            .await?;
+        app.handle_backtrack_overlay_event(&mut tui, &mut server, event)?;
     }
     // The previous page ends immediately above the 18 rows that were visible.
     assert_eq!(row_containing(&tui, "line 19"), last_row);
@@ -1478,8 +1475,7 @@ async fn inline_transcript_scroll_burst_moves_once_per_input_on_the_next_frame()
             TuiEvent::Key(KeyCode::Up.into()),
             TuiEvent::Draw,
         ] {
-            app.handle_backtrack_overlay_event(&mut tui, &mut server, event)
-                .await?;
+            app.handle_backtrack_overlay_event(&mut tui, &mut server, event)?;
         }
         assert_eq!(row_containing(&tui, "line 30"), initial + 1);
     }
@@ -1494,8 +1490,7 @@ async fn inline_transcript_scroll_burst_moves_once_per_input_on_the_next_frame()
         TuiEvent::Key(KeyCode::Up.into()),
         TuiEvent::Draw,
     ] {
-        app.handle_backtrack_overlay_event(&mut tui, &mut server, event)
-            .await?;
+        app.handle_backtrack_overlay_event(&mut tui, &mut server, event)?;
     }
     assert_eq!(row_containing(&tui, "line 30"), initial + 4);
     server.shutdown().await?;
@@ -1512,8 +1507,7 @@ async fn inline_scroll_reversal_resumes_following_across_a_prompt_boundary() -> 
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     app.open_transcript_overlay(&mut tui);
-    app.handle_backtrack_overlay_event(&mut tui, &mut server, TuiEvent::Draw)
-        .await?;
+    app.handle_backtrack_overlay_event(&mut tui, &mut server, TuiEvent::Draw)?;
     let Some(Overlay::Transcript(overlay)) = &mut app.overlay else {
         panic!("expected an open transcript");
     };
@@ -1524,8 +1518,7 @@ async fn inline_scroll_reversal_resumes_following_across_a_prompt_boundary() -> 
         TuiEvent::Key(KeyCode::Down.into()),
         TuiEvent::Draw,
     ] {
-        app.handle_backtrack_overlay_event(&mut tui, &mut server, event)
-            .await?;
+        app.handle_backtrack_overlay_event(&mut tui, &mut server, event)?;
     }
     let Some(Overlay::Transcript(overlay)) = &app.overlay else {
         panic!("expected an open transcript");
@@ -1559,8 +1552,7 @@ async fn inline_transcript_search_draws_and_escape_precedes_backtrack() -> Resul
         TuiEvent::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
         TuiEvent::Draw,
     ] {
-        app.handle_backtrack_overlay_event(&mut tui, &mut app_server, event)
-            .await?;
+        app.handle_backtrack_overlay_event(&mut tui, &mut app_server, event)?;
     }
     let rendered = buffer_text(crate::custom_terminal::test_support::last_rendered_buffer(
         &tui.terminal,
@@ -1573,8 +1565,7 @@ async fn inline_transcript_search_draws_and_escape_precedes_backtrack() -> Resul
         &mut tui,
         &mut app_server,
         TuiEvent::Key(KeyCode::Enter.into()),
-    )
-    .await?;
+    )?;
     assert!(
         matches!(&app.overlay, Some(Overlay::Transcript(overlay)) if overlay.has_active_interaction() && !overlay.is_search_editing())
     );
@@ -1600,8 +1591,7 @@ async fn inline_transcript_search_draws_and_escape_precedes_backtrack() -> Resul
             /*is_first_line*/ false,
         ))),
     )?;
-    app.handle_backtrack_overlay_event(&mut tui, &mut app_server, TuiEvent::Draw)
-        .await?;
+    app.handle_backtrack_overlay_event(&mut tui, &mut app_server, TuiEvent::Draw)?;
     let buffer = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal);
     let highlighted = buffer
         .content()
@@ -1615,15 +1605,13 @@ async fn inline_transcript_search_draws_and_escape_precedes_backtrack() -> Resul
         &mut tui,
         &mut app_server,
         TuiEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-    )
-    .await?;
+    )?;
     assert!(!app.backtrack.overlay_preview_active);
     app.handle_backtrack_overlay_event(
         &mut tui,
         &mut app_server,
         TuiEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-    )
-    .await?;
+    )?;
     assert!(app.backtrack.overlay_preview_active);
     app.close_transcript_overlay(&mut tui);
     app_server.shutdown().await?;

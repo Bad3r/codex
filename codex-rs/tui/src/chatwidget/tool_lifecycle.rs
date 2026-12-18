@@ -6,16 +6,22 @@
 use super::*;
 use crate::thread_transcript::tools::McpHistory;
 use codex_app_server_protocol::McpToolCallProgressNotification;
+use codex_utils_path_uri::EnvironmentPathUri;
 use codex_utils_path_uri::LegacyAppPathString;
 
 impl ChatWidget {
-    pub(super) fn on_patch_apply_begin(&mut self, changes: HashMap<PathBuf, FileChange>) {
+    pub(super) fn on_patch_apply_begin(&mut self, changes: Vec<FileUpdateChange>) {
         self.add_to_history(history_cell::new_patch_event(changes, &self.config.cwd));
     }
 
-    pub(super) fn on_view_image_tool_call(&mut self, id: String, path: LegacyAppPathString) {
+    pub(super) fn on_view_image_tool_call(
+        &mut self,
+        id: String,
+        path: LegacyAppPathString,
+        owner: Option<&EnvironmentPathUri>,
+    ) {
         self.flush_answer_stream_with_separator();
-        self.add_to_history(history_cell::new_view_image_tool_call(id, path));
+        self.add_to_history(history_cell::new_view_image_tool_call(id, path, owner));
         self.request_redraw();
     }
 
@@ -33,10 +39,8 @@ impl ChatWidget {
     ) {
         self.flush_answer_stream_with_separator();
         let image = history_cell::new_image_generation_call(
-            item.id,
-            &item.status,
-            item.revised_prompt,
-            item.saved_path,
+            item,
+            self.session_cwd().infer_path_convention(),
         );
         if self.local_settings.transcript_mode.is_owned()
             && !turn_id.is_empty()

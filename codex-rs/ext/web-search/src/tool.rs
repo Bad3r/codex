@@ -432,7 +432,9 @@ fn parse_local_response(
                     }
                     LocalContentItem::InputImage { image_url } => is_inline_image(&image_url)
                         .then_some(FunctionCallOutputContentItem::InputImage {
-                            image: ImageReference::Inline { image_url },
+                            image: ImageReference::Inline {
+                                image_url: image_url.into(),
+                            },
                             detail: Some(DEFAULT_IMAGE_DETAIL),
                         }),
                 })
@@ -629,7 +631,7 @@ mod tests {
         // The command's own detail is not taken: `low` would turn the image into a placeholder.
         let image = |image_url: &str| FunctionCallOutputContentItem::InputImage {
             image: ImageReference::Inline {
-                image_url: image_url.to_string(),
+                image_url: image_url.into(),
             },
             detail: Some(ImageDetail::High),
         };
@@ -739,7 +741,7 @@ mod tests {
         };
         let image = FunctionCallOutputContentItem::InputImage {
             image: ImageReference::Inline {
-                image_url: "data:image/png;base64,AAAA".to_string(),
+                image_url: "data:image/png;base64,AAAA".into(),
             },
             detail: Some(ImageDetail::High),
         };

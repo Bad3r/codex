@@ -347,7 +347,7 @@ fn answers_join_as_one_service_answer() {
     // The local images keep their place; the service's text follows them.
     let image = FunctionCallOutputContentItem::InputImage {
         image: ImageReference::Inline {
-            image_url: "data:image/png;base64,AAAA".to_string(),
+            image_url: "data:image/png;base64,AAAA".into(),
         },
         detail: None,
     };

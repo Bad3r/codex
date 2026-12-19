@@ -1,4 +1,5 @@
-//! State and startup handling for a single captured environment.
+//! Operations on a captured environment. Only this module and its snapshot
+//! implementation can inspect the lifecycle variants.
 
 use std::sync::Arc;
 
@@ -15,6 +16,9 @@ use super::TurnEnvironmentResolution;
 use super::TurnEnvironmentResult;
 use crate::session::turn_context::TurnEnvironment;
 use crate::shell_snapshot::ShellSnapshot;
+
+mod snapshot;
+pub use snapshot::TurnEnvironmentSnapshot;
 
 /// Model-visible status. An admitted environment stays selected during a transport outage.
 #[derive(Clone, Copy, Debug, serde::Deserialize, PartialEq, Eq, serde::Serialize)]
@@ -50,8 +54,16 @@ impl EnvironmentStatus {
     }
 }
 
+/// One environment captured for a turn. The selection stays bound to the same
+/// executor even if the live registry replaces or removes it.
 #[derive(Clone, Debug)]
-pub(crate) enum TurnEnvironmentState {
+pub(crate) struct TurnEnvironmentState {
+    lifecycle: Lifecycle,
+}
+
+/// Startup and connection status are independent. A ready executor can go offline.
+#[derive(Clone, Debug)]
+enum Lifecycle {
     Ready(TurnEnvironment),
     Starting(StartingTurnEnvironment),
     /// Unavailable for execution, but still selected when evaluating permissions.
@@ -76,37 +88,83 @@ pub(crate) enum ResolveEnvError {
 }
 
 impl TurnEnvironmentState {
-    pub(crate) fn selection(&self) -> &TurnEnvironmentSelection {
-        match self {
-            Self::Ready(environment) => &environment.selection,
-            Self::Starting(environment) => &environment.selection,
-            Self::Failed { selection, .. } => selection,
+    fn ready(environment: TurnEnvironment) -> Self {
+        Self {
+            lifecycle: Lifecycle::Ready(environment),
         }
     }
 
-    pub(super) fn from_resolution(
+    fn starting(environment: StartingTurnEnvironment) -> Self {
+        Self {
+            lifecycle: Lifecycle::Starting(environment),
+        }
+    }
+
+    /// The original selection remains available during startup and after failure.
+    pub(crate) fn selection(&self) -> &TurnEnvironmentSelection {
+        match &self.lifecycle {
+            Lifecycle::Ready(environment) => &environment.selection,
+            Lifecycle::Starting(environment) => &environment.selection,
+            Lifecycle::Failed { selection, .. } => selection,
+        }
+    }
+
+    /// Inspect known executor metadata without waiting or reconnecting.
+    pub(crate) fn resolved(&self) -> Option<&TurnEnvironment> {
+        match &self.lifecycle {
+            Lifecycle::Ready(env) => Some(env),
+            Lifecycle::Starting(_) | Lifecycle::Failed { .. } => None,
+        }
+    }
+
+    /// Resolve the selected executor for a tool call.
+    pub(crate) fn for_execution(&self) -> Result<&TurnEnvironment, ResolveEnvError> {
+        self.resolved()
+            .ok_or_else(|| ResolveEnvError::Unavailable(self.selection().environment_id.clone()))
+    }
+
+    pub(crate) fn readiness(&self) -> Result<EnvironmentStatus, &str> {
+        match &self.lifecycle {
+            Lifecycle::Ready(env) => Ok(EnvironmentStatus::attached(env.environment())),
+            Lifecycle::Starting(_) => Ok(EnvironmentStatus::Starting),
+            Lifecycle::Failed { error, .. } => Err(error),
+        }
+    }
+
+    /// Wait for startup to finish, then report the current connection status.
+    pub(crate) async fn wait_for_readiness(&self) -> Result<EnvironmentStatus, String> {
+        if let Lifecycle::Starting(env) = &self.lifecycle {
+            let env = env.wait_until_ready().await.map_err(|e| e.to_string())?;
+            return Ok(EnvironmentStatus::attached(env));
+        }
+        self.readiness().map_err(str::to_owned)
+    }
+
+    fn from_resolution(
         starting: StartingTurnEnvironment,
         resolved: Option<TurnEnvironmentResult>,
     ) -> Self {
         let required_skills = starting.attachment.environment.required_skills().to_vec();
         if let EnvironmentConfigState::Failed(error) = &starting.selection.config {
             let error = error.clone();
-            return Self::Failed {
-                required_skills,
-                selection: starting
-                    .config_origin
-                    .into_input_selection(starting.selection),
-                error,
+            return Self {
+                lifecycle: Lifecycle::Failed {
+                    required_skills,
+                    selection: starting
+                        .config_origin
+                        .into_input_selection(starting.selection),
+                    error,
+                },
             };
         }
-        match resolved {
+        let lifecycle = match resolved {
             Some(Ok(environment)) => match environment.into_turn_environment(
                 starting.selection.clone(),
                 starting.config_origin,
                 starting.attachment,
             ) {
-                Ok(environment) => Self::Ready(environment),
-                Err(error) => Self::Failed {
+                Ok(environment) => Lifecycle::Ready(environment),
+                Err(error) => Lifecycle::Failed {
                     required_skills,
                     selection: starting
                         .config_origin
@@ -119,7 +177,7 @@ impl TurnEnvironmentState {
                     environment_id = %starting.selection.environment_id,
                     "skipping failed turn environment: {err}"
                 );
-                Self::Failed {
+                Lifecycle::Failed {
                     required_skills,
                     selection: starting
                         .config_origin
@@ -127,29 +185,43 @@ impl TurnEnvironmentState {
                     error: err.to_string(),
                 }
             }
-            None => Self::Starting(starting),
+            None => Lifecycle::Starting(starting),
+        };
+        Self { lifecycle }
+    }
+
+    /// A child can reuse the captured executor even while its configuration is pending.
+    pub(super) fn executor_for_child(&self) -> Option<&Arc<Environment>> {
+        match &self.lifecycle {
+            Lifecycle::Ready(env) => Some(&env.attachment.environment),
+            Lifecycle::Starting(env) => Some(&env.attachment.environment),
+            Lifecycle::Failed { .. } => None,
         }
     }
-}
 
-impl TurnEnvironmentState {
     /// Reuse completed startup without resolving a pending owner's configuration.
     pub(super) fn inherit_startup(
         self,
         requested: &TurnEnvironmentSelection,
-        executor: &Environment,
         shell_snapshot: &ShellSnapshot,
     ) -> (
         Option<TurnEnvironmentResolution>,
         Option<PendingConfiguration>,
     ) {
+        // A workspace override keeps the executor but needs its own startup.
+        if !self.selection().has_same_workspace(requested) {
+            return (None, None);
+        }
         let wants_ready = matches!(
             requested.config,
             EnvironmentConfigState::Ready(_) | EnvironmentConfigState::FromThread
         );
-        let rebuild = !executor.is_remote() && shell_snapshot.should_rebuild_inherited();
-        let mut ready = match self {
-            Self::Ready(env) if wants_ready => ResolvedEnvironment {
+        let rebuild = self
+            .executor_for_child()
+            .is_some_and(|executor| !executor.is_remote())
+            && shell_snapshot.should_rebuild_inherited();
+        let mut ready = match self.lifecycle {
+            Lifecycle::Ready(env) if wants_ready => ResolvedEnvironment {
                 shell: env.shell,
                 user_home_dir: env.user_home_dir,
                 executor_platform_os: env.executor_platform_os,
@@ -160,7 +232,7 @@ impl TurnEnvironmentState {
                 shell_snapshot_v2_supported: env.shell_snapshot_v2_supported,
                 installed_config: None,
             },
-            Self::Starting(starting)
+            Lifecycle::Starting(starting)
                 if wants_ready
                     && matches!(starting.selection.config, EnvironmentConfigState::Ready(_)) =>
             {
@@ -172,7 +244,7 @@ impl TurnEnvironmentState {
                 ready.installed_config = None;
                 ready
             }
-            Self::Starting(starting)
+            Lifecycle::Starting(starting)
                 if matches!(requested.config, EnvironmentConfigState::Pending) =>
             {
                 return (None, starting.owner_configuration());

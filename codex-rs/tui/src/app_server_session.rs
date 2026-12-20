@@ -3,7 +3,7 @@
 //! This module owns the typed JSON-RPC calls needed by the TUI and keeps
 //! request/response plumbing out of `App` and `ChatWidget`.
 
-mod account;
+pub(crate) mod account;
 mod cloud_fork;
 pub(crate) use account::SessionAccount;
 #[cfg(test)]
@@ -15,6 +15,8 @@ mod external_agent_config;
 pub(crate) mod fs;
 mod history;
 mod models;
+mod network_policy;
+pub(crate) use network_policy::NetworkPolicy;
 pub(crate) mod provider_selection;
 #[cfg(test)]
 #[path = "app_server_session/provider_selection_tests.rs"]
@@ -428,6 +430,7 @@ pub(crate) struct AppServerSession {
     /// Owns events and the connection lifetime for live sessions. Request-only views share the
     /// request handle below and have no connection owner.
     connection_owner: Option<AppServerClient>,
+    pub(crate) network_policy: Option<NetworkPolicy>,
     request_handle: AppServerRequestHandle,
     request_id_namespace: Option<Uuid>,
     next_request_id: i64,
@@ -739,6 +742,7 @@ impl AppServerSession {
         Self {
             backend_id,
             connection_owner,
+            network_policy: None,
             request_handle,
             request_id_namespace: None,
             next_request_id: 1,
@@ -1299,21 +1303,22 @@ impl AppServerSession {
     /// Used by both `bootstrap` (to populate the initial UI) and `get_login_status`
     /// (to check auth mode without the overhead of a full bootstrap).
     pub(crate) async fn read_account(&mut self) -> Result<GetAccountResponse> {
-        let account_request_id = self.next_request_id();
-        self.request_handle
-            .request_typed(ClientRequest::GetAccount {
-                request_id: account_request_id,
-                params: GetAccountParams {
-                    refresh_token: false,
-                },
-            })
+        let request_id = self.next_request_id();
+        account::read_account(&self.request_handle, request_id)
             .await
             .map_err(|err| bootstrap_request_error("account/read failed", err))
     }
 
     pub(crate) async fn next_event(&mut self) -> Option<AppServerSessionEvent> {
+        use codex_app_server_protocol::AccountUpdateReason;
         let event = loop {
-            let mut event = self.connection_owner.as_mut()?.next_event().await?;
+            let event = self.connection_owner.as_mut()?.next_event().await;
+            if matches!(event, None | Some(AppServerEvent::Disconnected { .. }))
+                && let Some(network) = &self.network_policy
+            {
+                network.policy().invalidate();
+            }
+            let mut event = event?;
             if let AppServerEvent::ServerNotification(notification) = &mut event
                 && let ServerNotification::AgentMessageDelta(delta) = notification.as_mut()
             {
@@ -1328,7 +1333,13 @@ impl AppServerSession {
         };
         if let codex_app_server_client::AppServerEvent::ServerNotification(notification) = &event {
             match notification.as_ref() {
-                codex_app_server_protocol::ServerNotification::AccountUpdated(_) => {
+                codex_app_server_protocol::ServerNotification::AccountUpdated(update) => {
+                    if let Some(network) = &self.network_policy {
+                        if update.reason != Some(AccountUpdateReason::WorkspaceRoutingReady) {
+                            network.policy().invalidate();
+                        }
+                        tokio::spawn(network.refresh(self.request_handle()));
+                    }
                     self.chatgpt_identity = None;
                     self.default_model = None;
                     self.available_models.clear();

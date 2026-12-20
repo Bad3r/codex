@@ -921,6 +921,8 @@ fn preserves_agent_message_metadata_in_legacy_history() {
         delivery: Some(AgentMessageDelivery::Async),
         questions: Some(questions.clone()),
         file_environment: Some(environment.clone()),
+        content_format: None,
+        rendering: None,
     };
     let wire = serde_json::to_vec(&message.as_legacy_events()).unwrap();
     let items = serde_json::from_slice::<Vec<EventMsg>>(&wire)
@@ -957,6 +959,12 @@ fn replays_file_backed_image_generation_end_events_into_turn_history() {
             serde_json::json!({"nestedKey": [0, false, null]}),
         ),
     ]);
+    // The original OS is different and this old event has no owner.
+    let foreign = if cfg!(windows) {
+        "/tmp/ig_123.png"
+    } else {
+        r"C:\tmp\ig_123.png"
+    };
     let items = vec![
             RolloutItem::EventMsg(turn_started("turn-image")),
             RolloutItem::EventMsg(user_message("generate an image")),
@@ -974,7 +982,7 @@ fn replays_file_backed_image_generation_end_events_into_turn_history() {
                         resets_at: Some(1_786_150_800),
                     },
                 ),
-                saved_path: Some(test_path_buf("/tmp/ig_123.png").abs().into()),
+                saved_path: Some(codex_utils_path_uri::LegacyAppPathString::from_string(foreign)),
                 saved_path_uri: None,
                 input_images: vec![ImageGenerationInputImage {
                     path_uri: None,
@@ -1024,8 +1032,8 @@ fn replays_file_backed_image_generation_end_events_into_turn_history() {
                                 resets_at: Some(1_786_150_800),
                             },
                         ),
-                        saved_path: Some(test_path_buf("/tmp/ig_123.png").abs().into()),
-                        saved_path_display: None,
+                        saved_path: None,
+                        saved_path_display: Some(foreign.into()),
                         saved_path_uri: None,
                         input_images: vec![ImageGenerationInputImage {
                             path_uri: None,
@@ -1663,7 +1671,7 @@ fn reconstructs_declined_exec_and_patch_items() {
             stderr: "patch rejected by user".into(),
             success: false,
             changes: [(
-                PathBuf::from("README.md"),
+                "README.md".into(),
                 codex_protocol::protocol::FileChange::Add {
                     content: "hello\n".into(),
                 },
@@ -2137,7 +2145,7 @@ fn patch_apply_begin_records_file_change() {
             turn_id: turn_id.to_string(),
             auto_approved: false,
             changes: [(
-                PathBuf::from("README.md"),
+                "README.md".into(),
                 codex_protocol::protocol::FileChange::Add {
                     content: "hello\n".into(),
                 },
@@ -2192,7 +2200,7 @@ fn apply_patch_approval_request_records_file_change() {
             turn_id: turn_id.to_string(),
             started_at_ms: 1_250,
             changes: [(
-                PathBuf::from("README.md"),
+                "README.md".into(),
                 codex_protocol::protocol::FileChange::Add {
                     content: "hello\n".into(),
                 },

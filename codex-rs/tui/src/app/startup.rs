@@ -506,7 +506,8 @@ impl App {
         }
         let (app_event_tx, mut app_event_rx) = unbounded_channel();
         let saved_openings = super::sidebar_loading::Openings::default();
-        let app_event_tx = AppEventSender::for_app(app_event_tx);
+        let app_event_tx = AppEventSender::for_app(app_event_tx)
+            .with_ambiguous_width(tui.terminal.ambiguous_width);
         #[cfg(target_os = "linux")]
         {
             tui.suspend_context.sleep = app_event_tx.system_sleep.linux.clone();
@@ -824,7 +825,7 @@ impl App {
         }
         let mut provider_writes = HashMap::new();
         let model_catalog = Arc::new(
-            ModelCatalog::new(available_models.clone(), bootstrap.catalog_provider)
+            ModelCatalog::from_catalogs(app_server.catalogs.clone())
                 .for_backend(app_server.backend_id(), &mut provider_writes)
                 .with_collaboration_modes(bootstrap.collaboration_modes),
         );
@@ -2371,7 +2372,6 @@ See the Codex keymap documentation for supported actions and examples."
                                         config,
                                         &launch_provider,
                                         launch_choices.model.as_deref(),
-                                        /*catalog*/ None,
                                     );
                                     spawn_startup_thread_start(
                                         server,

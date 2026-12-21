@@ -20,7 +20,7 @@
 //! search, or blocking view. The app reads clipboard text asynchronously and delivers a normal
 //! paste only while the same thread, draft, and cursor remain eligible. Intervening input or focus
 //! loss cancels the pending paste; a late clipboard result cannot overwrite newer input.
-//! Pending WSL image pastes track disjoint edits, preserve selection and guard submission.
+//! Image reads from shortcuts and empty bracketed pastes preserve selection and guard submission.
 //! The live voice strip renders after effort ignition, followed by the Astra sparkle when eligible.
 //! Owned transcripts keep persistent status below the composer and hints on a separate final row.
 //! Shortcut help opens a grouped action list above the composer and can switch to a keyboard.
@@ -476,6 +476,7 @@ pub(crate) use self::footer_state::CommandPopupPlacement;
 use self::footer_state::ComposerLayout;
 pub(crate) use self::footer_state::ComposerRenderOptions;
 use self::footer_state::FooterState;
+pub(crate) use self::footer_state::TranscriptFocus;
 pub(crate) use self::footer_state::TranscriptFooter;
 use self::history_search::HistorySearchSession;
 use self::popup_state::ActivePopup;
@@ -797,7 +798,7 @@ impl ChatComposer {
 
         let mut this = Self {
             enhanced_keys_supported,
-            draft: DraftState::new(default_keymap.clone()),
+            draft: DraftState::new(default_keymap.clone(), app_event_tx.ambiguous_width),
             popups: Box::default(),
             picker_usage: PickerUsage::default(),
             app_event_tx,
@@ -3680,6 +3681,7 @@ impl ChatComposer {
             )
         {
             self.footer.mode = reset_mode_after_activity(self.footer.mode);
+            self.prepare_shell_prefix();
             self.draft.is_bash_mode = true;
             self.draft.textarea.enter_vim_insert_mode();
             return (InputResult::None, true);
@@ -4016,11 +4018,7 @@ impl ChatComposer {
         if self.config.shell_commands_enabled
             && !self.draft.is_bash_mode
             && self.draft.textarea.text().starts_with('!')
-            && self
-                .draft
-                .textarea
-                .pending_image_target()
-                .is_none_or(|target| target.start() != 0)
+            && self.prepare_shell_prefix()
         {
             self.draft.textarea.absorb_prompt_prefix(/*prefix_len*/ 1);
             self.draft.is_bash_mode = true;
@@ -4681,7 +4679,9 @@ impl ChatComposer {
         &self,
         options: ComposerRenderOptions<'_>,
     ) -> SetCursorStyle {
-        if options.footer.is_some_and(|footer| footer.is_interactive)
+        if options
+            .footer
+            .is_some_and(TranscriptFooter::has_keyboard_focus)
             || self.draft.textarea.uses_vim_insert_cursor()
         {
             SetCursorStyle::SteadyBar
@@ -4886,7 +4886,7 @@ impl ChatComposer {
         }
         if let Some(selection) = options.rendered_selection
             && !self.popup_active()
-            && options.footer.is_none_or(|footer| !footer.is_interactive)
+            && options.footer.is_none_or(|footer| !footer.is_interactive())
         {
             let revision = (options.warning_count, self.footer_props().is_task_running);
             let changed = self.footer.selection_revision.replace(revision) != revision;
@@ -5083,7 +5083,10 @@ impl ChatComposer {
         );
         if options.unfocused {
             buf.set_style(composer_rect, crate::style::quiet_workspace_style());
-        } else if options.footer.is_some_and(|footer| footer.is_interactive) {
+        } else if options
+            .footer
+            .is_some_and(TranscriptFooter::has_keyboard_focus)
+        {
             buf.set_style(composer_rect, Style::default().dim());
         }
     }

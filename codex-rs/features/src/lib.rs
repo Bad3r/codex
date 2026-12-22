@@ -336,6 +336,8 @@ pub enum Feature {
     McpToolListChanged,
     /// Preserve content blocks alongside structured JSON in direct MCP tool outputs.
     McpDirectCallMixedOutput,
+    /// Save MCP arguments over 256 KiB as null in paginated thread history.
+    TruncateMcpArguments,
     /// Discover and share eligible local stdio connections across chats.
     McpConnectionSharing,
     /// Use the app server's fixed launch directories for shared REPL servers.
@@ -348,6 +350,8 @@ pub enum Feature {
     CodexAppsMcp20260728,
     /// Let host-owned Apps catalog reads overlap the initial tool inventory.
     AppsEarlyResourceDiscovery,
+    /// Route hosted resource links through the app account that returned them.
+    AppsResourceLinks,
     /// Let RMCP coordinate OAuth refresh through the configured credential store.
     McpOAuthRefreshCoordination,
     /// Enable enterprise refresh-token authorization for configured MCP resources.
@@ -2159,6 +2163,13 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: false,
     },
     FeatureSpec {
+        id: Feature::TruncateMcpArguments,
+        audience: Audience::General,
+        key: "truncate_mcp_arguments",
+        stage: Stage::Stable,
+        default_enabled: true,
+    },
+    FeatureSpec {
         id: Feature::McpConnectionSharing,
         audience: Audience::General,
         key: "mcp_connection_sharing",
@@ -2197,6 +2208,13 @@ pub const FEATURES: &[FeatureSpec] = &[
         id: Feature::CodexAppsMcp20260728,
         audience: Audience::General,
         key: "codex_apps_mcp_2026_07_28",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::AppsResourceLinks,
+        audience: Audience::General,
+        key: "apps_resource_links",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
     },

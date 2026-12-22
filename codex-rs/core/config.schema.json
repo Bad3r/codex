@@ -880,6 +880,9 @@
                 }
               ]
             },
+            "apps_resource_links": {
+              "type": "boolean"
+            },
             "async_compaction": {
               "$ref": "#/definitions/FeatureToml_for_AsyncCompactionConfigToml"
             },
@@ -1556,6 +1559,9 @@
               "type": "boolean"
             },
             "transcript_v2": {
+              "type": "boolean"
+            },
+            "truncate_mcp_arguments": {
               "type": "boolean"
             },
             "tui_app_server": {
@@ -8764,6 +8770,9 @@
             }
           ]
         },
+        "apps_resource_links": {
+          "type": "boolean"
+        },
         "async_compaction": {
           "$ref": "#/definitions/FeatureToml_for_AsyncCompactionConfigToml"
         },
@@ -9440,6 +9449,9 @@
           "type": "boolean"
         },
         "transcript_v2": {
+          "type": "boolean"
+        },
+        "truncate_mcp_arguments": {
           "type": "boolean"
         },
         "tui_app_server": {

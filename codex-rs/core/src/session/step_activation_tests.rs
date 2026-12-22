@@ -9,13 +9,12 @@ use crate::session::Submission;
 use crate::session::handlers::submission_loop;
 use crate::session::step_context::StepContext;
 use crate::session::step_settings::StepSettings;
-use crate::session::tests::HeldStepTask;
 use crate::session::tests::finish_active_task;
 use crate::session::tests::make_session_and_context;
 use crate::session::tests::update_selected_settings_for_test;
 use crate::session::tests::update_turn_settings_for_test;
 use crate::session::turn_context::TurnEnvironment;
-use crate::state::TaskKind;
+use crate::state::TurnKind;
 use codex_config::AutoReviewRequirementsToml;
 use codex_config::ConfigLayerStack;
 use codex_config::ConfigRequirements;
@@ -230,7 +229,7 @@ async fn next_step_waits_for_environment_publication_before_capturing() {
         ),
         ("next-step-model", Some(&next_cwd), selections),
     );
-    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    session.abort_turn(TurnAbortReason::Interrupted).await;
 }
 
 enum PendingUpdate {
@@ -651,14 +650,7 @@ async fn activation_fixture(models: Vec<ModelInfo>) -> ActivationFixture {
     let turn = Arc::clone(&prepared);
     let finish = Arc::new(Notify::new());
     session
-        .spawn_task(
-            prepared,
-            Vec::new(),
-            HeldStepTask {
-                kind: TaskKind::Compact,
-                finish: Arc::clone(&finish),
-            },
-        )
+        .spawn_held_turn(prepared, TurnKind::Compact, Arc::clone(&finish))
         .await;
     ActivationFixture {
         session,
@@ -1017,8 +1009,8 @@ async fn delayed_activation_does_not_retarget_a_task(change: TaskChangeDuringLoo
     let cancellation_token = {
         let active = session.active_turn.lock().await;
         let turn = active.as_ref().expect("active turn");
-        let task = turn.task().expect("active task");
-        task.cancellation_token.clone()
+        let running = turn.running().expect("active task");
+        running.cancellation_token.clone()
     };
     let (expected_turn, expected_inputs) = match change {
         TaskChangeDuringLookup::CancelledWithRejectedDestination => {
@@ -1036,13 +1028,10 @@ async fn delayed_activation_does_not_retarget_a_task(change: TaskChangeDuringLoo
             };
             let inputs = replacement.next_step_settings.load_full();
             session
-                .spawn_task(
+                .spawn_held_turn(
                     Arc::clone(&replacement),
-                    Vec::new(),
-                    HeldStepTask {
-                        kind: TaskKind::Compact,
-                        finish: Arc::new(Notify::new()),
-                    },
+                    TurnKind::Compact,
+                    Arc::new(Notify::new()),
                 )
                 .await;
             assert!(Arc::ptr_eq(&turn.next_step_settings.load_full(), &original));
@@ -1059,7 +1048,7 @@ async fn delayed_activation_does_not_retarget_a_task(change: TaskChangeDuringLoo
         &expected_inputs,
     ));
     assert_eq!(desired_step_settings(&session).await, desired);
-    session.abort_all_tasks(TurnAbortReason::Replaced).await;
+    session.abort_turn(TurnAbortReason::Replaced).await;
 }
 
 #[derive(Clone, Copy)]
@@ -1078,13 +1067,10 @@ async fn country_updates_preserve_captured_steps_without_model_switching() {
     let session = Arc::new(session);
     let turn = Arc::new(turn);
     session
-        .spawn_task(
+        .spawn_held_turn(
             Arc::clone(&turn),
-            Vec::new(),
-            HeldStepTask {
-                kind: TaskKind::Compact,
-                finish: Arc::new(Notify::new()),
-            },
+            TurnKind::Compact,
+            Arc::new(Notify::new()),
         )
         .await;
     let original = turn.next_step_settings.load_full();
@@ -1121,7 +1107,7 @@ async fn country_updates_preserve_captured_steps_without_model_switching() {
     assert_eq!(review.request_country, RequestCountry::UNKNOWN);
     assert_eq!(original.request_country(), &RequestCountry::default());
     assert_eq!(desired_step_settings(&session).await, defaults);
-    session.abort_all_tasks(TurnAbortReason::Replaced).await;
+    session.abort_turn(TurnAbortReason::Replaced).await;
 }
 
 #[test_case(false; "reviewer allow-list")]
@@ -1175,7 +1161,7 @@ async fn reviewer_only_activation_enforces_managed_authority(required_review: bo
     ));
     assert!(Arc::ptr_eq(&turn.next_step_settings.load_full(), &original));
     assert_eq!(desired_step_settings(&session).await, desired);
-    session.abort_all_tasks(TurnAbortReason::Replaced).await;
+    session.abort_turn(TurnAbortReason::Replaced).await;
 }
 
 #[test_case(ManagedAuthorizationChange::ApprovalPolicy; "approval policy refreshed during lookup")]
@@ -1273,7 +1259,7 @@ async fn delayed_activation_rechecks_live_managed_authorization(
     );
     assert!(Arc::ptr_eq(&turn.next_step_settings.load_full(), &original));
     assert_eq!(desired_step_settings(&session).await, desired);
-    session.abort_all_tasks(TurnAbortReason::Replaced).await;
+    session.abort_turn(TurnAbortReason::Replaced).await;
 }
 
 #[derive(Clone, Copy)]

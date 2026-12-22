@@ -91,13 +91,10 @@ async fn step_discovery_reconciles_mcp_skips_prewarm_and_releases_lock_on_cancel
     let initial_key = recorder.client.cache_key();
 
     session
-        .spawn_task(
+        .spawn_held_turn(
             Arc::clone(&turn_context),
-            Vec::new(),
-            HeldStepTask {
-                kind: TaskKind::Regular,
-                finish: Arc::new(tokio::sync::Notify::new()),
-            },
+            TurnKind::Regular,
+            Arc::new(tokio::sync::Notify::new()),
         )
         .await;
     session.mark_mcp_runtime_dirty(McpRefreshReason::ExplicitInvalidation);
@@ -158,7 +155,7 @@ async fn step_discovery_reconciles_mcp_skips_prewarm_and_releases_lock_on_cancel
         .await
         .expect("late startup is a no-op after a real step");
     assert_eq!(recorder.keys.lock().expect("recorded keys").len(), 3);
-    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    session.abort_turn(TurnAbortReason::Interrupted).await;
 }
 
 async fn catalog_session() -> (Arc<Session>, Arc<Recorder>) {

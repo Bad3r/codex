@@ -390,6 +390,8 @@ pub enum Feature {
     ExecutorCapabilityDiscovery,
     /// Acquire V2 executor inventories without publishing or activating their capabilities.
     ExecutorCapabilityDiscoveryV2,
+    /// Ask supported remote executors to sync cloud plugins before DiscoveryV2.
+    ExecutorPluginReconciliation,
     /// Skip host skill snapshots when no registered contributor requires them.
     SkipHostSkillDiscovery,
     /// Removed compatibility flag for plugin-bundled lifecycle hooks.
@@ -460,6 +462,10 @@ pub enum Feature {
     ImageGeneration,
     /// Load the image generation tool definition on demand in code mode.
     DeferImageGeneration,
+    /// Guide prompt writing in the deferred image generation tool description.
+    ImageGenerationPromptGuidance,
+    /// Select the minimal rewrite variant when deferred prompt guidance is enabled.
+    ImageGenerationMinimalRewrite,
     /// Allow the image-generation tool to request a backend-assembled GIF.
     ImageGenerationAnimation,
     /// Omit inline image and audio content from app-server item notifications.
@@ -601,6 +607,8 @@ pub enum Feature {
     AsyncCompactionRootOnly,
     /// Include retained images in the remote compaction context budget.
     CompactionImageBudget,
+    /// Use prepared dimensions for original-detail file images pending server usage.
+    FileImageTokenAccounting,
     /// Retain client-authored developer messages across compacted context windows.
     RetainClientDeveloperMessages,
     /// Honor client-requested tool-output retention across context windows.
@@ -2347,6 +2355,13 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: false,
     },
     FeatureSpec {
+        id: Feature::ExecutorPluginReconciliation,
+        audience: Audience::General,
+        key: "executor_plugin_reconciliation",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
         id: Feature::SkipHostSkillDiscovery,
         audience: Audience::General,
         key: "skip_host_skill_discovery",
@@ -2497,6 +2512,20 @@ pub const FEATURES: &[FeatureSpec] = &[
         id: Feature::DeferImageGeneration,
         audience: Audience::General,
         key: "defer_image_generation",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::ImageGenerationPromptGuidance,
+        audience: Audience::General,
+        key: "image_generation_prompt_guidance",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::ImageGenerationMinimalRewrite,
+        audience: Audience::General,
+        key: "image_generation_minimal_rewrite",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
     },
@@ -3064,6 +3093,13 @@ pub const FEATURES: &[FeatureSpec] = &[
         key: "compaction_image_budget",
         stage: Stage::Stable,
         default_enabled: true,
+    },
+    FeatureSpec {
+        id: Feature::FileImageTokenAccounting,
+        audience: Audience::General,
+        key: "file_image_token_accounting",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
     },
     FeatureSpec {
         id: Feature::RetainClientDeveloperMessages,

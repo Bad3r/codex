@@ -186,7 +186,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use std::time::Instant;
-use tokio::select;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::unbounded_channel;
@@ -229,6 +228,7 @@ mod cloud_environments;
 mod cloud_open;
 mod cloud_rows;
 mod cloud_switch_wait;
+mod cloud_task_reads;
 mod dynamic_tool_tasks;
 #[cfg(test)]
 pub(crate) use cloud_switch_wait::wait_for_cloud_switch;
@@ -890,6 +890,9 @@ impl App {
         app_server: &AppServerSession,
         mut event: TuiEvent,
     ) -> Option<IncomingEvent> {
+        if matches!(event, TuiEvent::Resume) {
+            self.cancel_cloud_selection();
+        }
         #[cfg(unix)]
         if let Some(message) = tui.event_broker.take_suspend_timeout_message() {
             self.chat_widget.add_error_message(message.into());

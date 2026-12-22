@@ -1090,6 +1090,9 @@
             "executor_capability_discovery_v2": {
               "type": "boolean"
             },
+            "executor_plugin_reconciliation": {
+              "type": "boolean"
+            },
             "experimental_use_unified_exec_tool": {
               "type": "boolean"
             },
@@ -1106,6 +1109,9 @@
               "type": "boolean"
             },
             "file_backed_tool_audio": {
+              "type": "boolean"
+            },
+            "file_image_token_accounting": {
               "type": "boolean"
             },
             "gateway_setup_wizard": {
@@ -1187,6 +1193,12 @@
               "type": "boolean"
             },
             "image_generation_animation": {
+              "type": "boolean"
+            },
+            "image_generation_minimal_rewrite": {
+              "type": "boolean"
+            },
+            "image_generation_prompt_guidance": {
               "type": "boolean"
             },
             "image_resize_notice": {
@@ -3742,7 +3754,7 @@
           "type": "boolean"
         },
         "stream_idle_timeout_ms": {
-          "description": "Idle timeout (in milliseconds) to wait for activity on a streaming response before treating the connection as lost.",
+          "description": "Maximum time (in milliseconds) to wait for activity on a streaming response. For Responses over HTTP, this also limits the total time per attempt to upload the request, wait for headers, and read any error body.",
           "format": "uint64",
           "minimum": 0.0,
           "type": "integer"
@@ -8912,6 +8924,9 @@
         "executor_capability_discovery_v2": {
           "type": "boolean"
         },
+        "executor_plugin_reconciliation": {
+          "type": "boolean"
+        },
         "experimental_use_unified_exec_tool": {
           "type": "boolean"
         },
@@ -8928,6 +8943,9 @@
           "type": "boolean"
         },
         "file_backed_tool_audio": {
+          "type": "boolean"
+        },
+        "file_image_token_accounting": {
           "type": "boolean"
         },
         "gateway_setup_wizard": {
@@ -9009,6 +9027,12 @@
           "type": "boolean"
         },
         "image_generation_animation": {
+          "type": "boolean"
+        },
+        "image_generation_minimal_rewrite": {
+          "type": "boolean"
+        },
+        "image_generation_prompt_guidance": {
           "type": "boolean"
         },
         "image_resize_notice": {

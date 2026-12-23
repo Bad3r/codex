@@ -579,7 +579,6 @@ pub(crate) enum CompactedHistoryInstallation<'a> {
     AudioBudget {
         snapshot: &'a ContextManager,
         step: &'a StepContext,
-        started_item: &'a TurnItem,
     },
     Complete(
         CompactedHistoryMetadata,
@@ -5091,6 +5090,7 @@ impl Session {
         );
         let session_telemetry = settings.telemetry(&turn_context.session_telemetry);
         let environments = environments.or_cancel(cancellation_token).await?;
+        let environment_names = codex_environment_id::EnvironmentNames::Registered;
         let inherited_environments = inherited_environments.unwrap_or_else(|| environments.clone());
         // Keep both preparation futures off caller stacks while they are live together.
         let started = Instant::now();
@@ -5418,6 +5418,7 @@ impl Session {
             turn: turn_context,
             extension_data: Arc::new(extension_data),
             environments,
+            environment_names,
             inherited_environments,
             executor_hook_sources,
             mcp,
@@ -5686,11 +5687,7 @@ impl Session {
             let complete_replacement =
                 matches!(&installation, CompactedHistoryInstallation::Complete(..));
             let replacement = match installation {
-                CompactedHistoryInstallation::AudioBudget {
-                    snapshot,
-                    step,
-                    started_item,
-                } => {
+                CompactedHistoryInstallation::AudioBudget { snapshot, step } => {
                     if !state.history.same_audio_input(snapshot) {
                         return false;
                     }
@@ -5719,7 +5716,7 @@ impl Session {
                             compaction_model_hash: None,
                             reviewer_compaction_hash: None,
                         },
-                        started_item: Some((&step.turn, started_item)),
+                        started_item: None,
                     }
                 }
                 CompactedHistoryInstallation::Complete(metadata, _) => {

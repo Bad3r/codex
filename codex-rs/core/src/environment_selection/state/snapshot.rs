@@ -26,6 +26,7 @@ use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathUri;
 use futures::FutureExt;
 
+use super::EnvironmentStatusMode;
 use super::Lifecycle;
 use super::ResolveEnvError;
 use super::TurnEnvironmentState;
@@ -36,6 +37,7 @@ use crate::session::turn_context::TurnEnvironment;
 /// retain these bindings without resolving a different set of environments.
 #[derive(Clone, Debug, Default)]
 pub struct TurnEnvironmentSnapshot {
+    pub(crate) status_mode: EnvironmentStatusMode,
     // Keep every selected environment, including failures, in its original order.
     environments: Vec<TurnEnvironmentState>,
 }
@@ -51,6 +53,7 @@ impl TurnEnvironmentSnapshot {
         environments: impl IntoIterator<Item = StartingTurnEnvironment>,
     ) -> Self {
         Self {
+            status_mode: EnvironmentStatusMode::Inline,
             environments: environments
                 .into_iter()
                 .map(TurnEnvironmentState::starting)
@@ -72,6 +75,19 @@ impl TurnEnvironmentSnapshot {
     pub(crate) fn registered_ids(&self) -> impl Iterator<Item = RegisteredEnvironmentId> + '_ {
         self.registrations()
             .map(|state| RegisteredEnvironmentId::new(&state.selection().environment_id))
+    }
+
+    /// Preserve the session's naming mode even for an empty selection.
+    pub(crate) async fn environment_names(
+        &self,
+        mapping: &SessionModelIdMapping,
+    ) -> CodexResult<EnvironmentNames> {
+        if !mapping.short_environment_ids() {
+            return Ok(EnvironmentNames::Registered);
+        }
+        Ok(EnvironmentNames::Assigned(
+            self.environment_ids(mapping).await?.into(),
+        ))
     }
 
     /// Resolve aliases in captured selection order, including starting and failed executors.
@@ -131,7 +147,10 @@ impl TurnEnvironmentSnapshot {
                 Lifecycle::Ready(_) | Lifecycle::Failed { .. } => state.clone(),
             })
             .collect();
-        Self { environments }
+        Self {
+            environments,
+            status_mode: self.status_mode,
+        }
     }
 
     pub(crate) fn turn_environments(&self) -> impl Iterator<Item = &TurnEnvironment> {
@@ -215,7 +234,9 @@ impl TurnEnvironmentSnapshot {
             (None, [only]) => only,
             (None, _) => return Err(ResolveEnvError::TargetRequired),
         };
-        selected.for_execution().map_err(|err| err.for_model(names))
+        selected
+            .for_execution(self.status_mode)
+            .map_err(|err| err.for_model(names))
     }
 
     /// Resolve file links against the environment that produced this message.
@@ -347,7 +368,10 @@ impl TurnEnvironmentSnapshot {
                 .map_err(|err| err.to_string())?;
             environments.push(TurnEnvironmentState::ready(environment.clone()));
         }
-        Ok(Self { environments })
+        Ok(Self {
+            environments,
+            status_mode: self.status_mode,
+        })
     }
 
     /// Requests for native children retain ready and starting attachments from their spawning step.

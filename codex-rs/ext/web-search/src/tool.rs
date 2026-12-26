@@ -231,7 +231,11 @@ impl WebSearchTool {
             }
         };
         let (local_answer, remote_answer) = tokio::join!(ask_local, ask_remote);
-        if self.local.is_some() {
+        // A failed mixed call exposes neither answer to the model.
+        if self.local.is_some()
+            && local_answer.as_ref().is_none_or(Result::is_ok)
+            && remote_answer.as_ref().is_none_or(Result::is_ok)
+        {
             if let Some(Ok(answer)) = &local_answer {
                 self.remote_refs.record_local(&answer.response);
             }

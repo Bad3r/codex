@@ -188,6 +188,9 @@ pub trait ThreadLifecycleContributor<C: Sync>: Send + Sync {
         })
     }
 
+    /// Restores extension state from durable completion data in rollout order.
+    fn restore_thread_state(&self, _replay: &[&serde_json::Value], _thread_store: &ExtensionData) {}
+
     /// Called after the initialized thread is registered with its host.
     fn on_thread_ready<'a>(&'a self, input: ThreadReadyInput<'a, C>) -> ExtensionFuture<'a, ()> {
         Box::pin(async move {

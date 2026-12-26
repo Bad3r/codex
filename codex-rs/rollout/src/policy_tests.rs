@@ -303,3 +303,70 @@ fn paginated_mcp_bounds_errors_without_a_result() {
     assert!(message.contains("truncated for persistence"));
     assert!(message.ends_with("tail"));
 }
+
+#[test]
+fn web_search_replay_survives_each_history_mode() {
+    use codex_extension_items::web_search::WebSearchItem;
+    use codex_history::RolloutEventMetadata;
+    use codex_history::RolloutItem;
+    use codex_history::RolloutLine;
+    use codex_protocol::models::WebSearchAction;
+    use codex_protocol::protocol::WebSearchEndEvent;
+
+    let replay = json!({"web.search.v1": {"local": [], "remote": {"ref": null}}});
+    let with_replay = |event| RolloutItem::EventMsg {
+        event,
+        metadata: Some(RolloutEventMetadata {
+            extension_data: Some(replay.clone()),
+            ..Default::default()
+        }),
+    };
+    let canonical = with_replay(EventMsg::ItemCompleted(ItemCompletedEvent {
+        content_token_count: None,
+        thread_id: ThreadId::new(),
+        turn_id: "turn".to_string(),
+        item: TurnItem::Extension(ExtensionItem::WebSearch(WebSearchItem {
+            id: "call".to_string(),
+            query: "query".to_string(),
+            action: None,
+            results: None,
+            output: Some("answer".to_string()),
+        })),
+        started_at_ms: None,
+        completed_at_ms: 1,
+    }));
+    let legacy = with_replay(EventMsg::WebSearchEnd(WebSearchEndEvent {
+        call_id: "call".to_string(),
+        query: "query".to_string(),
+        action: WebSearchAction::Other,
+        results: None,
+    }));
+
+    for (mode, expected) in [
+        (ThreadHistoryMode::Legacy, &legacy),
+        (ThreadHistoryMode::Paginated, &canonical),
+    ] {
+        let kept: Vec<_> = [&canonical, &legacy]
+            .into_iter()
+            .filter_map(|item| super::persisted_rollout_item(item, mode))
+            .collect();
+        let [item] = kept.as_slice() else {
+            panic!("exactly one completion must survive");
+        };
+        let record = RolloutLine {
+            timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+            ordinal: None,
+            item: item.clone().into_owned(),
+        };
+        let restored =
+            crate::parse_rollout_line_bytes(&serde_json::to_vec(&record).unwrap()).unwrap();
+        assert!(matches!(
+            &restored.item,
+            RolloutItem::EventMsg { metadata: Some(metadata), .. }
+                if metadata.extension_data.as_ref() == Some(&replay)
+        ));
+        let event = serde_json::to_value(restored.item.event_msg()).unwrap();
+        assert_eq!(event, serde_json::to_value(expected.event_msg()).unwrap());
+        assert!(event.get("extension_data").is_none());
+    }
+}

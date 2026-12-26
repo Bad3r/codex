@@ -5,10 +5,12 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use codex_core::config::ConfigBuilder;
 use codex_extension_api::ConversationHistory;
 use codex_extension_api::ExtensionData;
+use codex_extension_api::ExtensionTurnItem;
 use codex_extension_api::NoopTurnItemEmitter;
 use codex_extension_api::ThreadLifecycleContributor;
 use codex_extension_api::ThreadStartInput;
@@ -18,6 +20,8 @@ use codex_extension_api::ToolContributor;
 use codex_extension_api::ToolExecutor;
 use codex_extension_api::ToolName;
 use codex_extension_api::ToolPayload;
+use codex_extension_api::TurnItemEmissionFuture;
+use codex_extension_api::TurnItemEmitter;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_model_provider::WorkspaceRoutingContext;
@@ -71,6 +75,14 @@ fn local_command(dir: &Path, response: &JsonValue) -> std::path::PathBuf {
 }
 
 async fn web_run(server: &MockServer, command: &Path) -> Arc<dyn ToolExecutor> {
+    web_run_with_replay(server, command, &[]).await
+}
+
+async fn web_run_with_replay(
+    server: &MockServer,
+    command: &Path,
+    replay: &[&JsonValue],
+) -> Arc<dyn ToolExecutor> {
     let home = tempfile::tempdir().unwrap();
     let mut config = ConfigBuilder::default()
         .codex_home(home.path().to_path_buf())
@@ -109,6 +121,7 @@ async fn web_run(server: &MockServer, command: &Path) -> Arc<dyn ToolExecutor> {
         }),
         ..(*established).clone()
     });
+    extension.restore_thread_state(replay, &thread_store);
     let step_store = ExtensionData::new("step");
     step_store.insert(WebSearchMode::Live);
     let mut tools = extension.tools_for_step(&session_store, &thread_store, &step_store);
@@ -126,6 +139,38 @@ async fn call_with_status(
     arguments: JsonValue,
     success: Option<bool>,
 ) -> String {
+    call_with_emitter(tool, arguments, success, Arc::new(NoopTurnItemEmitter)).await
+}
+
+#[derive(Default)]
+struct ReplayEmitter(Mutex<Vec<JsonValue>>);
+
+impl TurnItemEmitter for ReplayEmitter {
+    fn emit_started<'a>(&'a self, _: ExtensionTurnItem) -> TurnItemEmissionFuture<'a> {
+        Box::pin(async {})
+    }
+
+    fn emit_completed<'a>(&'a self, _: ExtensionTurnItem) -> TurnItemEmissionFuture<'a> {
+        Box::pin(async {})
+    }
+
+    fn emit_completed_with_replay<'a>(
+        &'a self,
+        _: ExtensionTurnItem,
+        replay: Option<JsonValue>,
+    ) -> TurnItemEmissionFuture<'a> {
+        Box::pin(async move {
+            self.0.lock().unwrap().extend(replay);
+        })
+    }
+}
+
+async fn call_with_emitter(
+    tool: &Arc<dyn ToolExecutor>,
+    arguments: JsonValue,
+    success: Option<bool>,
+    emitter: Arc<dyn TurnItemEmitter>,
+) -> String {
     let payload = ToolPayload::Function {
         arguments: arguments.to_string(),
     };
@@ -139,7 +184,7 @@ async fn call_with_status(
             truncation_policy: TruncationPolicy::Tokens(1000),
             source: ToolCallSource::Direct,
             conversation_history: ConversationHistory::default(),
-            turn_item_emitter: Arc::new(NoopTurnItemEmitter),
+            turn_item_emitter: emitter,
             attachment_store: codex_core::passthrough_image_store(),
             ephemeral: false,
             environments: Vec::new(),
@@ -282,12 +327,15 @@ async fn a_remote_failure_preserves_a_visible_remote_ref() {
         call(&tool, json!({"image_query": [{"q": "visible"}]})).await,
         visible
     );
-    let failed = call_with_status(
+    let emitter = Arc::new(ReplayEmitter::default());
+    let failed = call_with_emitter(
         &tool,
         json!({"image_query": [{"q": "failed"}], "search_query": [{"q": "local"}]}),
         Some(false),
+        emitter.clone(),
     )
     .await;
+    assert!(emitter.0.lock().unwrap().is_empty());
     assert!(failed.contains("remote search failed"), "{failed}");
     assert!(dir.path().join("request0.json").exists());
     assert_eq!(
@@ -328,12 +376,15 @@ async fn a_local_failure_preserves_a_visible_local_ref() {
         visible
     );
     std::fs::write(dir.path().join("answer.json"), "invalid JSON").unwrap();
-    let failed = call_with_status(
+    let emitter = Arc::new(ReplayEmitter::default());
+    let failed = call_with_emitter(
         &tool,
         json!({"image_query": [{"q": "remote"}], "search_query": [{"q": "failed"}]}),
         Some(false),
+        emitter.clone(),
     )
     .await;
+    assert!(emitter.0.lock().unwrap().is_empty());
     assert!(failed.contains("invalid response"), "{failed}");
     assert!(dir.path().join("request1.json").exists());
     std::fs::write(dir.path().join("answer.json"), r#"{"output":"local page"}"#).unwrap();
@@ -343,5 +394,120 @@ async fn a_local_failure_preserves_a_visible_local_ref() {
         "local page"
     );
     assert_eq!(request(dir.path(), 2).get("refs"), None);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn restored_refs_route_to_their_visible_answers() {
+    let server = MockServer::start().await;
+    let output = format!(
+        "Visible page (https://example.test/cited)\n{}\n{}",
+        cite("cited"),
+        cite("unknown-page"),
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/alpha/search"))
+        .and(body_partial_json(
+            json!({"commands": {"image_query": [{"q": "image"}]}}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "output": output,
+            "results": [
+                {"ref_id": "result-only", "url": "https://example.test/result", "title": "Result"},
+                {"ref_id": "replaced", "url": "https://example.test/old", "title": "Old"}
+            ],
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/alpha/search"))
+        .and(body_partial_json(
+            json!({"commands": {"open": [{"ref_id": "unknown-page"}]}}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"output": "service page"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let original = tempfile::tempdir().unwrap();
+    let command = local_command(original.path(), &json!({"output": "local block\n"}));
+    let tool = web_run(&server, &command).await;
+    let emitter = Arc::new(ReplayEmitter::default());
+    assert_eq!(
+        call_with_emitter(
+            &tool,
+            json!({"search_query": [{"q": "local"}], "image_query": [{"q": "image"}]}),
+            None,
+            emitter.clone(),
+        )
+        .await,
+        format!("local block\n{SEPARATOR}{output}")
+    );
+    std::fs::write(
+        original.path().join("answer.json"),
+        json!({"output": cite("replaced")}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        call_with_emitter(
+            &tool,
+            json!({"search_query": [{"q": "replacement"}]}),
+            None,
+            emitter.clone(),
+        )
+        .await,
+        cite("replaced"),
+    );
+
+    let bytes = serde_json::to_vec(&*emitter.0.lock().unwrap()).unwrap();
+    let replay: Vec<JsonValue> = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(replay.len(), 2);
+    assert_eq!(
+        replay[0],
+        json!({"web.search.v1": {"local": [], "remote": {
+            "cited": {"url": "https://example.test/cited", "title": "Visible page"},
+            "unknown-page": null,
+            "result-only": {"url": "https://example.test/result", "title": "Result"},
+            "replaced": {"url": "https://example.test/old", "title": "Old"}
+        }}})
+    );
+    assert_eq!(
+        replay[1],
+        json!({"web.search.v1": {"local": ["replaced"], "remote": {}}})
+    );
+
+    let resumed = tempfile::tempdir().unwrap();
+    let command = local_command(resumed.path(), &json!({"output": "local page"}));
+    let resumed_tool =
+        web_run_with_replay(&server, &command, &replay.iter().collect::<Vec<_>>()).await;
+    for (n, (id, expected_hint)) in [
+        (
+            "cited",
+            Some(json!({"cited": {"url": "https://example.test/cited", "title": "Visible page"}})),
+        ),
+        (
+            "result-only",
+            Some(json!({"result-only": {"url": "https://example.test/result", "title": "Result"}})),
+        ),
+        ("replaced", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            call(&resumed_tool, json!({"open": [{"ref_id": id}]})).await,
+            "local page"
+        );
+        assert_eq!(
+            request(resumed.path(), n).get("refs"),
+            expected_hint.as_ref()
+        );
+    }
+    assert_eq!(
+        call(&resumed_tool, json!({"open": [{"ref_id": "unknown-page"}]})).await,
+        "service page",
+    );
+    assert!(!resumed.path().join("request3.json").exists());
     server.verify().await;
 }

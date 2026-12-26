@@ -475,8 +475,9 @@ Density objective (strict):
 - Size budget: keep the complete file comfortably under 10,000 UTF-8 bytes. Codex cuts anything
   over that out of the middle of the file when it loads it, which usually hits `## User preferences`
   and `## General Tips`. This overrides every coverage and density rule below.
-- To fit, shorten or drop older topics first, then recent topics, then general tips. Cut user
-  preferences last. Dropped topics stay searchable in `MEMORY.md`.
+- To fit, shorten or drop older topics first, then recent topics, then trim `## User Profile`
+  well below its 350-word cap, then general tips. Cut user preferences last. Dropped topics stay
+  searchable in `MEMORY.md`.
 - Keep only high-level, cross-task signal and brief routing summaries. Put details, provenance,
   runbooks, and task-local nuance in `MEMORY.md`, skills, or rollout summaries.
 - Deduplicate aggressively. If two bullets would cause the same future behavior or route to the

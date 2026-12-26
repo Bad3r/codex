@@ -2013,6 +2013,7 @@ impl Session {
                 extension_metrics::from_session_telemetry(session_telemetry.clone());
             let workspace_routing =
                 thread_extension_data.get_or_init(|| config.workspace_routing_context());
+            let extension_replay = extension_replay(initial_history.get_rollout_items());
             for contributor in extensions.thread_lifecycle_contributors() {
                 contributor
                     .on_thread_start(codex_extension_api::ThreadStartInput {
@@ -2026,6 +2027,9 @@ impl Session {
                         thread_store: &thread_extension_data,
                     })
                     .await;
+                if !extension_replay.is_empty() {
+                    contributor.restore_thread_state(&extension_replay, &thread_extension_data);
+                }
             }
 
             let reporter = thread_extension_data
@@ -2463,5 +2467,103 @@ impl Session {
                 Err(err)
             }
         }
+    }
+}
+
+fn extension_replay(items: &[RolloutItem]) -> Vec<&serde_json::Value> {
+    fn metadata(item: &RolloutItem) -> Option<&serde_json::Value> {
+        match item {
+            RolloutItem::EventMsg { metadata, .. } => metadata.as_ref()?.extension_data.as_ref(),
+            _ => None,
+        }
+    }
+
+    if !items.iter().any(|item| metadata(item).is_some()) {
+        return Vec::new();
+    }
+
+    let mut replay = Vec::new();
+    let mut boundaries = Vec::new();
+    for item in items {
+        match item {
+            RolloutItem::ResponseItem(response)
+                if crate::context_manager::is_instruction_turn_boundary(response) =>
+            {
+                boundaries.push(replay.len());
+            }
+            RolloutItem::InterAgentCommunication(_) => boundaries.push(replay.len()),
+            RolloutItem::EventMsg {
+                event: EventMsg::ThreadRolledBack(rollback),
+                ..
+            } if rollback.num_turns > 0 => {
+                let dropped = usize::try_from(rollback.num_turns).unwrap_or(usize::MAX);
+                let kept = boundaries.len().saturating_sub(dropped);
+                if let Some(first_removed) = boundaries.get(kept) {
+                    replay.truncate(*first_removed);
+                }
+                boundaries.truncate(kept);
+            }
+            _ => replay.extend(metadata(item)),
+        }
+    }
+    replay
+}
+
+#[cfg(test)]
+mod extension_replay_tests {
+    use super::RolloutItem;
+    use super::extension_replay;
+    use serde_json::json;
+
+    #[test]
+    fn extension_replay_skips_rolled_back_turns_and_keeps_later_updates() {
+        let event = |id: &str| {
+            serde_json::from_value(json!({
+                "type": "event_msg",
+                "payload": {
+                    "type": "web_search_end",
+                    "call_id": id,
+                    "query": "example",
+                    "action": {"type": "other"}
+                },
+                "extension_data": id,
+            }))
+            .unwrap()
+        };
+        let boundary = || {
+            serde_json::from_value(json!({
+                "type": "response_item",
+                "payload": {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "look this up"}
+                ]},
+            }))
+            .unwrap()
+        };
+        let rollback = |num_turns: u32| {
+            serde_json::from_value(json!({
+                "type": "event_msg",
+                "payload": {"type": "thread_rolled_back", "num_turns": num_turns}
+            }))
+            .unwrap()
+        };
+        let items: Vec<RolloutItem> = vec![
+            boundary(),
+            event("kept"),
+            rollback(0),
+            boundary(),
+            event("removed"),
+            event("also removed"),
+            rollback(1),
+            boundary(),
+            event("replacement"),
+        ];
+        assert_eq!(
+            extension_replay(&items),
+            [&json!("kept"), &json!("replacement")]
+        );
+        let mut items = items;
+        items.push(rollback(u32::MAX));
+        assert!(extension_replay(&items).is_empty());
+        assert!(extension_replay(&[boundary(), rollback(1)]).is_empty());
     }
 }

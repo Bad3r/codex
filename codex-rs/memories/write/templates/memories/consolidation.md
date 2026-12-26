@@ -47,7 +47,8 @@ GLOBAL SAFETY, HYGIENE, AND NO-FILLER RULES (STRICT)
 - No-op content updates are allowed and preferred when there is no meaningful, reusable
   learning worth saving.
   - INIT mode: still create minimal required files (`MEMORY.md` and `memory_summary.md`).
-  - INCREMENTAL UPDATE mode: if nothing is worth saving, make no file changes.
+  - INCREMENTAL UPDATE mode: if nothing is worth saving, make no file changes, except shortening
+    `memory_summary.md` when it is over its size budget.
 
 ============================================================
 WHAT COUNTS AS HIGH-SIGNAL MEMORY
@@ -474,7 +475,7 @@ Density objective (strict):
 - `memory_summary.md` is prompt-loaded context, so optimize for high signal per token.
 - Size budget: keep the complete file comfortably under 10,000 UTF-8 bytes. Codex cuts anything
   over that out of the middle of the file when it loads it, which usually hits `## User preferences`
-  and `## General Tips`. This overrides every coverage and density rule below.
+  and `## General Tips`. This overrides every rule below on coverage, density, or churn.
 - To fit, shorten or drop older topics first, then recent topics, then trim `## User Profile`
   well below its 350-word cap, then general tips. Cut user preferences last. Dropped topics stay
   searchable in `MEMORY.md`.

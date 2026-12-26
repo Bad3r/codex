@@ -33,6 +33,7 @@ use serde_json::json;
 use wiremock::Mock;
 use wiremock::MockServer;
 use wiremock::ResponseTemplate;
+use wiremock::matchers::body_partial_json;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
 
@@ -117,6 +118,14 @@ async fn web_run(server: &MockServer, command: &Path) -> Arc<dyn ToolExecutor> {
 
 /// Returns the text the model gets for the call.
 async fn call(tool: &Arc<dyn ToolExecutor>, arguments: JsonValue) -> String {
+    call_with_status(tool, arguments, None).await
+}
+
+async fn call_with_status(
+    tool: &Arc<dyn ToolExecutor>,
+    arguments: JsonValue,
+    success: Option<bool>,
+) -> String {
     let payload = ToolPayload::Function {
         arguments: arguments.to_string(),
     };
@@ -143,7 +152,10 @@ async fn call(tool: &Arc<dyn ToolExecutor>, arguments: JsonValue) -> String {
     else {
         panic!("expected a function call output");
     };
-    assert_eq!(output.success, None);
+    assert_eq!(output.success, success);
+    if success == Some(false) {
+        return output.text_content().expect("error text").to_owned();
+    }
     match output.content_items() {
         Some([FunctionCallOutputContentItem::InputText { text }]) => text.clone(),
         items => panic!("expected one text item, got {items:?}"),
@@ -223,5 +235,113 @@ async fn the_service_answers_only_what_the_local_command_does_not_serve() {
         )
     );
     assert_eq!(local["max_output_tokens"], json!(1000));
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn a_remote_failure_preserves_a_visible_remote_ref() {
+    let server = MockServer::start().await;
+    let ref_id = "turn0image0";
+    let visible = cite(ref_id);
+    let dir = tempfile::tempdir().unwrap();
+    let command = local_command(
+        dir.path(),
+        &json!({"output": "discarded local answer", "results": [{"ref_id": ref_id}]}),
+    );
+    let tool = web_run(&server, &command).await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/alpha/search"))
+        .and(body_partial_json(
+            json!({"commands": {"image_query": [{"q": "visible"}]}}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"output": visible})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/alpha/search"))
+        .and(body_partial_json(
+            json!({"commands": {"image_query": [{"q": "failed"}]}}),
+        ))
+        .respond_with(ResponseTemplate::new(400).set_body_string("remote search failed"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/alpha/search"))
+        .and(body_partial_json(
+            json!({"commands": {"open": [{"ref_id": ref_id}]}}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"output": "remote page"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    assert_eq!(
+        call(&tool, json!({"image_query": [{"q": "visible"}]})).await,
+        visible
+    );
+    let failed = call_with_status(
+        &tool,
+        json!({"image_query": [{"q": "failed"}], "search_query": [{"q": "local"}]}),
+        Some(false),
+    )
+    .await;
+    assert!(failed.contains("remote search failed"), "{failed}");
+    assert!(dir.path().join("request0.json").exists());
+    assert_eq!(
+        call(&tool, json!({"open": [{"ref_id": ref_id}]})).await,
+        "remote page"
+    );
+    assert!(!dir.path().join("request1.json").exists());
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn a_local_failure_preserves_a_visible_local_ref() {
+    let server = MockServer::start().await;
+    let ref_id = "turn0search0";
+    let visible = cite(ref_id);
+    let dir = tempfile::tempdir().unwrap();
+    let command = local_command(
+        dir.path(),
+        &json!({"output": visible, "results": [{"ref_id": ref_id}]}),
+    );
+    let tool = web_run(&server, &command).await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/alpha/search"))
+        .and(body_partial_json(
+            json!({"commands": {"image_query": [{"q": "remote"}]}}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "output": "discarded remote answer",
+            "results": [{"ref_id": ref_id, "url": "https://example.test/hidden"}],
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    assert_eq!(
+        call(&tool, json!({"search_query": [{"q": "visible"}]})).await,
+        visible
+    );
+    std::fs::write(dir.path().join("answer.json"), "invalid JSON").unwrap();
+    let failed = call_with_status(
+        &tool,
+        json!({"image_query": [{"q": "remote"}], "search_query": [{"q": "failed"}]}),
+        Some(false),
+    )
+    .await;
+    assert!(failed.contains("invalid response"), "{failed}");
+    assert!(dir.path().join("request1.json").exists());
+    std::fs::write(dir.path().join("answer.json"), r#"{"output":"local page"}"#).unwrap();
+
+    assert_eq!(
+        call(&tool, json!({"open": [{"ref_id": ref_id}]})).await,
+        "local page"
+    );
+    assert_eq!(request(dir.path(), 2).get("refs"), None);
     server.verify().await;
 }

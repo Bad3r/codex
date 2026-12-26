@@ -1533,3 +1533,44 @@ fn dynamic_tools_updates_survive_replay_and_explicit_clear() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn extension_replay_roundtrips_beside_the_protocol_event() -> Result<()> {
+    let mut wire = json!({
+        "type": "event_msg",
+        "payload": {
+            "type": "task_complete",
+            "turn_id": "turn-1",
+            "last_agent_message": null,
+            "error": {"message": "invalid recording", "codex_error_info": "bad_request", "rejected_audio_file_ids": ["file_audio"]}
+        }
+    });
+    let old: RolloutItem = serde_json::from_value(wire.clone())?;
+    let replay = json!({"web.search.v1": {"local": [], "remote": {"ref": null}}});
+    wire["extension_data"] = replay.clone();
+    let item: RolloutItem = serde_json::from_value(wire.clone())?;
+    let RolloutItem::EventMsg {
+        metadata: Some(metadata),
+        ..
+    } = &item
+    else {
+        panic!("expected event metadata");
+    };
+    assert_eq!(metadata.extension_data.as_ref(), Some(&replay));
+    assert_eq!(metadata.rejected_audio_file_ids, ["file_audio"]);
+    assert_eq!(serde_json::to_value(&item)?, wire);
+    assert_eq!(
+        serde_json::to_value(item.event_msg())?,
+        serde_json::to_value(old.event_msg())?
+    );
+
+    wire.as_object_mut().unwrap().remove("extension_data");
+    wire["payload"]["error"]
+        .as_object_mut()
+        .unwrap()
+        .remove("rejected_audio_file_ids");
+    let old: RolloutItem = serde_json::from_value(wire.clone())?;
+    assert!(matches!(old, RolloutItem::EventMsg { metadata: None, .. }));
+    assert_eq!(serde_json::to_value(&old)?, wire);
+    Ok(())
+}

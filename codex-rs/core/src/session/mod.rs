@@ -3064,6 +3064,16 @@ impl Session {
 
     /// Persist durable events to rollout and send events to clients.
     pub(crate) async fn send_event(&self, turn_context: &TurnContext, msg: EventMsg) {
+        self.send_event_with_replay(turn_context, msg, /*replay*/ None)
+            .await;
+    }
+
+    async fn send_event_with_replay(
+        &self,
+        turn_context: &TurnContext,
+        msg: EventMsg,
+        replay: Option<Value>,
+    ) {
         if let EventMsg::McpToolCallProgress(mut progress) = msg {
             if self.tx_event.len() >= MCP_PROGRESS_BACKLOG_LIMIT {
                 return;
@@ -3104,6 +3114,9 @@ impl Session {
         } else {
             None
         };
+        if let Some(replay) = replay {
+            metadata.get_or_insert_with(Default::default).extension_data = Some(replay);
+        }
         apply_mcp_argument_policy(&turn_context.config.features, &msg, &mut metadata);
         if let EventMsg::Error(error) = &msg
             && error
@@ -3363,11 +3376,20 @@ impl Session {
     }
 
     pub(crate) async fn send_event_raw(&self, event: Event) {
+        self.send_event_raw_with_replay(event, /*replay*/ None)
+            .await;
+    }
+
+    pub(crate) async fn send_event_raw_with_replay(&self, event: Event, replay: Option<Value>) {
         // Keep event persistence out of callers' stack frames.
+        let metadata = replay.map(|extension_data| RolloutEventMetadata {
+            extension_data: Some(extension_data),
+            ..Default::default()
+        });
         Box::pin(self.send_event_raw_with_persistence(
             event,
             /*persist*/ true,
-            /*metadata*/ None,
+            metadata,
             || (),
         ))
         .await;
@@ -3594,6 +3616,24 @@ impl Session {
                 .map(Arc::new);
         }
         self.send_event(turn_context, EventMsg::ItemCompleted(event))
+            .await;
+    }
+
+    pub(crate) async fn emit_extension_item_completed(
+        &self,
+        turn_context: &TurnContext,
+        item: TurnItem,
+        replay: Option<Value>,
+    ) {
+        let event = self
+            .prepare_item_completed(
+                turn_context,
+                item,
+                /*content_token_count*/ None,
+                /*user_input_extension_data*/ None,
+            )
+            .await;
+        self.send_event_with_replay(turn_context, EventMsg::ItemCompleted(event), replay)
             .await;
     }
 

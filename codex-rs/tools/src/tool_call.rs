@@ -83,6 +83,15 @@ pub trait TurnItemEmitter: Send + Sync {
 
     /// Emits one completed visible turn item.
     fn emit_completed<'a>(&'a self, item: ExtensionTurnItem) -> TurnItemEmissionFuture<'a>;
+
+    /// Emits a completion with host-only extension state for rollout replay.
+    fn emit_completed_with_replay<'a>(
+        &'a self,
+        item: ExtensionTurnItem,
+        _replay: Option<serde_json::Value>,
+    ) -> TurnItemEmissionFuture<'a> {
+        self.emit_completed(item)
+    }
 }
 
 /// Callback-scoped view of a turn environment for extension tools.

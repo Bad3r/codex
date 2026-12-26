@@ -88,6 +88,8 @@ pub(super) enum RolloutItemWire<'a> {
     EventMsg {
         #[schemars(with = "EventMsg")]
         payload: RolloutEventPayload<'a>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extension_data: Option<Cow<'a, Value>>,
     },
     RealtimeItem {
         payload: Cow<'a, RealtimeItem>,
@@ -388,6 +390,10 @@ impl<'a> From<&'a RolloutItem> for RolloutItemWire<'a> {
                 payload: Cow::Borrowed(payload),
             },
             RolloutItem::EventMsg { event, metadata } => Self::EventMsg {
+                extension_data: metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.extension_data.as_ref())
+                    .map(Cow::Borrowed),
                 payload: RolloutEventPayload {
                     event: Cow::Borrowed(event),
                     rejected_audio_file_ids: Cow::Borrowed(
@@ -484,14 +490,17 @@ impl From<RolloutItemWire<'_>> for RolloutItem {
             RolloutItemWire::SecurityRiskScore { payload } => {
                 Self::SecurityRiskScore(payload.into_owned())
             }
-            RolloutItemWire::EventMsg { payload } => Self::EventMsg {
+            RolloutItemWire::EventMsg {
+                payload,
+                extension_data,
+            } => Self::EventMsg {
                 event: payload.event.into_owned(),
-                metadata: (!payload.rejected_audio_file_ids.is_empty()).then(|| {
-                    RolloutEventMetadata {
+                metadata: (extension_data.is_some() || !payload.rejected_audio_file_ids.is_empty())
+                    .then(|| RolloutEventMetadata {
                         rejected_audio_file_ids: payload.rejected_audio_file_ids.into_owned(),
+                        extension_data: extension_data.map(Cow::into_owned),
                         ..Default::default()
-                    }
-                }),
+                    }),
             },
             RolloutItemWire::RealtimeItem { payload } => Self::RealtimeItem(payload.into_owned()),
         }

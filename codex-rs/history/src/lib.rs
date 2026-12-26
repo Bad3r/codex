@@ -577,6 +577,8 @@ pub struct RolloutEventMetadata {
     pub persist_full_mcp_arguments: bool,
     /// Exact audio file identities rejected by the provider for the failed turn.
     pub rejected_audio_file_ids: Vec<String>,
+    /// Private state changes for extension replay.
+    pub extension_data: Option<serde_json::Value>,
 }
 
 impl Serialize for RolloutItem {

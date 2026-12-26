@@ -58,6 +58,8 @@ use crate::image_output::code_mode_result_schema;
 use crate::output::SearchOutput;
 use crate::routing::Answer;
 use crate::routing::LocalBackend;
+use crate::routing::REPLAY_KEY;
+use crate::routing::RefDelta;
 use crate::routing::RefHint;
 use crate::routing::RemoteRefs;
 use crate::routing::SERVES_ENV;
@@ -232,17 +234,20 @@ impl WebSearchTool {
         };
         let (local_answer, remote_answer) = tokio::join!(ask_local, ask_remote);
         // A failed mixed call exposes neither answer to the model.
-        if self.local.is_some()
-            && local_answer.as_ref().is_none_or(Result::is_ok)
-            && remote_answer.as_ref().is_none_or(Result::is_ok)
-        {
-            if let Some(Ok(answer)) = &local_answer {
-                self.remote_refs.record_local(&answer.response);
-            }
-            if let Some(Ok(answer)) = &remote_answer {
-                self.remote_refs.record_remote(&answer.response);
-            }
-        }
+        let delta = match (&local_answer, &remote_answer) {
+            (Some(Err(_)), _) | (_, Some(Err(_))) => None,
+            (local, remote) if self.local.is_some() => RefDelta::from_answers(
+                local
+                    .as_ref()
+                    .and_then(|answer| answer.as_ref().ok())
+                    .map(|answer| &answer.response),
+                remote
+                    .as_ref()
+                    .and_then(|answer| answer.as_ref().ok())
+                    .map(|answer| &answer.response),
+            ),
+            _ => None,
+        };
         let (output, results, content) = match merge(local_answer, remote_answer) {
             Ok(Answer { response, content }) => (Ok(response.output), response.results, content),
             Err(err) => (Err(search_error_message(err)), None, None),
@@ -268,22 +273,36 @@ impl WebSearchTool {
             WebSearchAction::Other => CoreWebSearchAction::Other,
         };
         let query = web_search_action_detail(&legacy_action);
+        // Keep live reference updates in the same order as durable completions.
+        let _commit = if delta.is_some() {
+            Some(self.remote_refs.commit_lock.lock().await)
+        } else {
+            None
+        };
+        let replay = delta.map(|delta| {
+            let replay = serde_json::json!({ (REPLAY_KEY): &delta });
+            self.remote_refs.apply(delta);
+            replay
+        });
         call.turn_item_emitter
-            .emit_completed(extension_turn_item(
-                WebSearchItem {
-                    id: call.call_id.clone(),
-                    query: query.clone(),
-                    action: Some(command_action),
-                    results: results.clone(),
-                    output: Some(shown),
-                },
-                EventMsg::WebSearchEnd(WebSearchEndEvent {
-                    call_id: call.call_id.clone(),
-                    query,
-                    action: legacy_action,
-                    results,
-                }),
-            ))
+            .emit_completed_with_replay(
+                extension_turn_item(
+                    WebSearchItem {
+                        id: call.call_id.clone(),
+                        query: query.clone(),
+                        action: Some(command_action),
+                        results: results.clone(),
+                        output: Some(shown),
+                    },
+                    EventMsg::WebSearchEnd(WebSearchEndEvent {
+                        call_id: call.call_id.clone(),
+                        query,
+                        action: legacy_action,
+                        results,
+                    }),
+                ),
+                replay,
+            )
             .await;
 
         Ok(output)

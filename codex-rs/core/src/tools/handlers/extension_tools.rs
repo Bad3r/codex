@@ -174,13 +174,23 @@ struct CoreTurnItemEmitter {
     turn: Weak<TurnContext>,
 }
 
-async fn emit_legacy_events(session: &Session, turn: &TurnContext, legacy_events: Vec<EventMsg>) {
+async fn emit_legacy_events(
+    session: &Session,
+    turn: &TurnContext,
+    legacy_events: Vec<EventMsg>,
+    replay: Option<serde_json::Value>,
+) {
+    // Only a single compatibility completion can stand in for the canonical item.
+    let mut replay = (legacy_events.len() == 1).then_some(replay).flatten();
     for msg in legacy_events {
         session
-            .send_event_raw(Event {
-                id: turn.sub_id.clone(),
-                msg,
-            })
+            .send_event_raw_with_replay(
+                Event {
+                    id: turn.sub_id.clone(),
+                    msg,
+                },
+                replay.take(),
+            )
             .await;
     }
 }
@@ -197,11 +207,25 @@ impl TurnItemEmitter for CoreTurnItemEmitter {
             } = item;
             let item = TurnItem::Extension(item);
             session.emit_turn_item_started(turn.as_ref(), &item).await;
-            emit_legacy_events(session.as_ref(), turn.as_ref(), legacy_events).await;
+            emit_legacy_events(
+                session.as_ref(),
+                turn.as_ref(),
+                legacy_events,
+                /*replay*/ None,
+            )
+            .await;
         })
     }
 
     fn emit_completed<'a>(&'a self, item: ExtensionTurnItem) -> TurnItemEmissionFuture<'a> {
+        self.emit_completed_with_replay(item, /*replay*/ None)
+    }
+
+    fn emit_completed_with_replay<'a>(
+        &'a self,
+        item: ExtensionTurnItem,
+        replay: Option<serde_json::Value>,
+    ) -> TurnItemEmissionFuture<'a> {
         Box::pin(async move {
             let (Some(session), Some(turn)) = (self.session.upgrade(), self.turn.upgrade()) else {
                 return;
@@ -211,8 +235,10 @@ impl TurnItemEmitter for CoreTurnItemEmitter {
                 legacy_events,
             } = item;
             let item = TurnItem::Extension(item);
-            session.emit_turn_item_completed(turn.as_ref(), item).await;
-            emit_legacy_events(session.as_ref(), turn.as_ref(), legacy_events).await;
+            session
+                .emit_extension_item_completed(turn.as_ref(), item, replay.clone())
+                .await;
+            emit_legacy_events(session.as_ref(), turn.as_ref(), legacy_events, replay).await;
         })
     }
 }

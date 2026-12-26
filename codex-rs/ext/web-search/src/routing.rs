@@ -17,6 +17,7 @@ use std::sync::PoisonError;
 use codex_api::SearchCommands;
 use codex_api::SearchResponse;
 use codex_protocol::models::FunctionCallOutputContentItem;
+use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 
@@ -95,7 +96,7 @@ impl ServedCommands {
 }
 
 /// The page a ref names, as the local command's `refs` request field carries it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct RefHint {
     pub(crate) url: String,
     pub(crate) title: String,
@@ -104,22 +105,55 @@ pub(crate) struct RefHint {
 /// The refs the service minted in this thread, each with the page its answer
 /// named, if it named one.
 #[derive(Debug, Default)]
-pub(crate) struct RemoteRefs(Mutex<HashMap<String, Option<RefHint>>>);
+pub(crate) struct RemoteRefs {
+    refs: Mutex<HashMap<String, Option<RefHint>>>,
+    pub(crate) commit_lock: tokio::sync::Mutex<()>,
+}
+
+pub(crate) const REPLAY_KEY: &str = "web.search.v1";
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct RefDelta {
+    local: Vec<String>,
+    remote: BTreeMap<String, Option<RefHint>>,
+}
+
+impl RefDelta {
+    pub(crate) fn from_answers(
+        local: Option<&SearchResponse>,
+        remote: Option<&SearchResponse>,
+    ) -> Option<Self> {
+        let local: Vec<_> = local
+            .map(minted_refs)
+            .unwrap_or_default()
+            .into_keys()
+            .collect();
+        let remote = remote.map(minted_refs).unwrap_or_default();
+        (!local.is_empty() || !remote.is_empty()).then_some(Self { local, remote })
+    }
+}
 
 impl RemoteRefs {
-    pub(crate) fn record_remote(&self, response: &SearchResponse) {
+    pub(crate) fn apply(&self, delta: RefDelta) {
         let mut refs = self.lock();
-        for (ref_id, hint) in minted_refs(response) {
-            refs.insert(ref_id, hint);
+        // A local ref replaces an older mapping. The remote answer appears last.
+        for ref_id in delta.local {
+            refs.remove(&ref_id);
+        }
+        refs.extend(delta.remote);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_remote(&self, response: &SearchResponse) {
+        if let Some(delta) = RefDelta::from_answers(None, Some(response)) {
+            self.apply(delta);
         }
     }
 
-    /// Forgets the refs a local answer minted: the newest ref of an id is the
-    /// one the model means.
+    #[cfg(test)]
     pub(crate) fn record_local(&self, response: &SearchResponse) {
-        let mut refs = self.lock();
-        for ref_id in minted_refs(response).into_keys() {
-            refs.remove(&ref_id);
+        if let Some(delta) = RefDelta::from_answers(Some(response), None) {
+            self.apply(delta);
         }
     }
 
@@ -128,7 +162,7 @@ impl RemoteRefs {
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Option<RefHint>>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.refs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

@@ -32,12 +32,15 @@ use codex_model_provider_info::ModelProviderInfo;
 use codex_protocol::config_types::WebSearchContextSize;
 use codex_protocol::config_types::WebSearchMode;
 use codex_protocol::openai_models::ModelInfo;
+use serde::Deserialize;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
 
 use crate::description::web_run_description;
 use crate::routing::LocalBackend;
+use crate::routing::REPLAY_KEY;
+use crate::routing::RefDelta;
 use crate::routing::RemoteRefs;
 use crate::schema::LITERATURE_SEARCH_QUERY;
 use crate::tool::WebSearchTool;
@@ -119,6 +122,18 @@ impl ThreadLifecycleContributor<Config> for WebSearchExtension {
                 .thread_store
                 .insert(WebSearchExtensionConfig::from(input.config));
         })
+    }
+
+    fn restore_thread_state(&self, replay: &[&Value], thread_store: &ExtensionData) {
+        for entry in replay {
+            let Some(delta) = entry.get(REPLAY_KEY) else {
+                continue;
+            };
+            match RefDelta::deserialize(delta) {
+                Ok(delta) => thread_store.get_or_init(RemoteRefs::default).apply(delta),
+                Err(_) => tracing::warn!("ignored malformed web search replay data"),
+            }
+        }
     }
 }
 

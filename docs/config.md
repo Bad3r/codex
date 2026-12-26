@@ -56,3 +56,8 @@ its output. A timeout, an invalid response, or a failure in either part of
 a mixed request fails the entire call. For a nonzero exit, Codex uses
 nonempty stderr as the error message, subject to its error length limit.
 Avoid printing secrets to stderr because the model can see that message.
+
+New successful calls save the reference routing information in the rollout
+for resume. Paginated resume restores reference information from its retained
+history window. Older rollouts without this information retain their existing
+behavior.

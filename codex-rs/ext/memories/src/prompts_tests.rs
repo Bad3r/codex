@@ -64,3 +64,25 @@ async fn v2_reads_only_its_own_summary_without_falling_back_to_v1()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn summary_within_the_consolidation_budget_is_not_truncated()
+-> Result<(), Box<dyn std::error::Error>> {
+    // The size budget that the consolidation templates in memories/write state.
+    const BUDGET_BYTES: usize = 10_000;
+    let home = tempdir()?;
+    let codex_home = AbsolutePathBuf::from_absolute_path(home.path())?;
+    let memories_dir = codex_home.join("memories");
+    tokio_fs::create_dir_all(&memories_dir).await?;
+
+    for (len, truncated) in [(BUDGET_BYTES, false), (BUDGET_BYTES + 1, true)] {
+        let summary = "a".repeat(len);
+        tokio_fs::write(memories_dir.join("memory_summary.md"), &summary).await?;
+        let instructions = build_memory_tool_developer_instructions(&codex_home, MemoryVersion::V1)
+            .await
+            .expect("instructions");
+        assert_eq!(instructions.contains("tokens truncated"), truncated);
+        assert_eq!(instructions.contains(&summary), !truncated);
+    }
+    Ok(())
+}

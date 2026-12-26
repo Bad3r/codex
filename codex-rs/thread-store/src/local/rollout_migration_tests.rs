@@ -3512,3 +3512,79 @@ async fn migration_skips_malformed_lines_and_trailing_partial_tail() {
     assert_eq!(turns.turns.len(), 1);
     assert_eq!(turns.turns[0].items.len(), 2);
 }
+
+#[tokio::test]
+async fn migration_preserves_web_search_replay_in_model_context() {
+    let home = TempDir::new().expect("create Codex home");
+    let thread_id = ThreadId::new();
+    let replay = json!({"web.search.v1": {
+        "local": [],
+        "remote": {
+            "page": {"url": "https://example.test/page", "title": "Example"},
+            "opaque": null
+        }
+    }});
+    let legacy: RolloutItem = serde_json::from_value(json!({
+        "type": "event_msg",
+        "payload": {
+            "type": "web_search_end",
+            "call_id": "search-call",
+            "query": "example",
+            "action": {"type": "other"}
+        },
+        "extension_data": replay,
+    }))
+    .expect("decode legacy search completion");
+    write_rollout(
+        home.path(),
+        thread_id,
+        SessionSource::Cli,
+        vec![started("search-turn"), legacy, completed("search-turn")],
+    );
+    let store = indexed_store(home.path()).await;
+    store
+        .migrate_rollouts(apply_options())
+        .await
+        .expect("migrate legacy search completion");
+
+    let context = store
+        .load_latest_model_context(LoadThreadHistoryParams {
+            thread_id,
+            include_archived: false,
+        })
+        .await
+        .expect("load migrated model context");
+    let searches: Vec<_> = context
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            RolloutItem::EventMsg {
+                event: EventMsg::ItemCompleted(completed),
+                metadata,
+            } => match &completed.item {
+                TurnItem::WebSearch(search) => Some((item, search, metadata)),
+                _ => None,
+            },
+            RolloutItem::EventMsg {
+                event: EventMsg::WebSearchEnd(_),
+                ..
+            } => {
+                panic!("unexpected duplicate legacy search completion")
+            }
+            _ => None,
+        })
+        .collect();
+    let [(item, search, metadata)] = searches.as_slice() else {
+        panic!("expected exactly one canonical search completion");
+    };
+    assert_eq!(search.id, "search-call");
+    assert_eq!(
+        metadata
+            .as_ref()
+            .and_then(|metadata| metadata.extension_data.as_ref()),
+        Some(&replay)
+    );
+    let event = serde_json::to_value(item.event_msg()).expect("serialize client event");
+    assert!(!event.to_string().contains("web.search.v1"));
+    assert!(!event.to_string().contains("https://example.test/page"));
+}

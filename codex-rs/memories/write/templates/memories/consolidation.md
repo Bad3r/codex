@@ -472,6 +472,11 @@ v1
 Density objective (strict):
 
 - `memory_summary.md` is prompt-loaded context, so optimize for high signal per token.
+- Size budget: keep the complete file comfortably under 10,000 UTF-8 bytes. Codex cuts anything
+  over that out of the middle of the file when it loads it, which usually hits `## User preferences`
+  and `## General Tips`. This overrides every coverage and density rule below.
+- To fit, shorten or drop older topics first, then recent topics, then general tips. Cut user
+  preferences last. Dropped topics stay searchable in `MEMORY.md`.
 - Keep only high-level, cross-task signal and brief routing summaries. Put details, provenance,
   runbooks, and task-local nuance in `MEMORY.md`, skills, or rollout summaries.
 - Deduplicate aggressively. If two bullets would cause the same future behavior or route to the
@@ -674,7 +679,8 @@ Notes:
   caveats, and decision triggers; move cross-task, stable, broadly reusable user defaults to
   `## User preferences`.
 - Coverage guardrail: ensure every top-level `# Task Group` in `MEMORY.md` is represented by
-  at least one topic bullet in this index (either directly or via a clearly subsuming compact topic).
+  at least one topic bullet in this index (either directly or via a clearly subsuming compact topic),
+  as far as the size budget allows.
 - Keep descriptions explicit but short: enough for a future agent to choose the right
   topic/keyword cluster, not enough to replace opening `MEMORY.md`.
 - `memory_summary.md` should not sound like a second-order executive summary. Prefer concrete,
@@ -852,6 +858,8 @@ WORKFLOW
 7. Final pass:
    - remove duplication in memory_summary, skills/, and MEMORY.md
    - verify `memory_summary.md` still begins with exactly `v1`
+   - verify with `wc -c` that `memory_summary.md` is under 10,000 bytes; if it is not, shorten it
+     and check again, even when nothing else in it needs an update
    - verify `memory_summary.md` is dense: brief high-level profile, compact actionable
      preferences, compact general tips, and a routing index rather than a second handbook
    - remove stale or low-signal blocks that are less likely to be useful in the future

@@ -69,3 +69,14 @@ fn build_consolidation_prompt_points_to_workspace_diff_and_extension_tree() {
     )));
     assert!(prompt.contains("workspace diff shows deleted extension resource files"));
 }
+
+#[test]
+fn consolidation_prompts_state_the_summary_size_budget() {
+    let temp = tempdir().unwrap();
+
+    // The read path keeps 2,500 tokens of the summary, at 4 bytes each.
+    for version in [MemoryVersion::V1, MemoryVersion::V2] {
+        let prompt = build_consolidation_prompt_for_version(temp.path(), version);
+        assert!(prompt.contains("comfortably under 10,000 UTF-8 bytes"));
+    }
+}

@@ -100,6 +100,50 @@ trusted_hash="sha256:0ce1576fe35be5168d6e93ea09dc7c82fd2c69f9a126d387bb127811359
 
 const linux = process.platform === "linux" ? describe : describe.skip;
 linux("Tool confirmation", () => {
+  it("keeps question answers separate from tool confirmation on the same stream", async () => {
+    const { thread } = await fixture();
+    const ask = call("ask", "request_user_input", {
+      questions: [
+        {
+          id: "color",
+          header: "Palette",
+          question: "Which color?",
+          options: [
+            { label: "Red", description: "Warm" },
+            { label: "Blue", description: "Cool" },
+          ],
+        },
+      ],
+    });
+    const proxy = await startResponsesTestProxy({ responseBodies: [ask, call("inspect"), done] });
+    const onUserInput = jest.fn(() => ({ color: "Blue" }));
+    const confirm = jest.fn(({ toolUseId }: ToolConfirmationRequest) => toolUseId === "ask");
+    const options: TurnOptions = { onUserInput, toolConfirmation: { confirm } };
+    try {
+      const { events } = await thread(proxy.url).runStreamed("Choose and inspect", options);
+      options.onUserInput = () => ({ color: "Red" });
+      options.toolConfirmation = { confirm: () => true };
+      for await (const event of events) {
+        if (event.type === "turn.completed") break;
+      }
+      expect(onUserInput).toHaveBeenCalledTimes(1);
+      expect(proxy.requests[1]!.json.input).toContainEqual(
+        expect.objectContaining({
+          call_id: "ask",
+          output: JSON.stringify({ answers: { color: { answers: ["Blue"] } } }),
+        }),
+      );
+      expect(confirm).toHaveBeenCalledWith(
+        expect.objectContaining({ toolUseId: "inspect" }),
+        expect.anything(),
+      );
+      expect(proxy.requests[2]?.body).toContain("Tool use was not confirmed");
+      expect(proxy.requests[2]?.body).not.toContain("input_image");
+    } finally {
+      await proxy.close();
+    }
+  }, 30000);
+
   it("isolates the replacement process after an environment login", async () => {
     const { home, cwd } = await fixture();
     const proxy = await startResponsesTestProxy({ responseBodies: [call("check"), done] });
@@ -133,6 +177,66 @@ linux("Tool confirmation", () => {
       await proxy.close();
     }
   }, 30000);
+
+  it.each([false, true])(
+    "checks the linked worktree before confirming tools (competing hook: %s)",
+    async (competing) => {
+      const { home, cwd, thread } = await fixture();
+      const main = path.join(home, "main");
+      const git = path.join(main, ".git", "worktrees", "work");
+      await mkdir(git, { recursive: true });
+      await writeFile(path.join(main, ".git", "HEAD"), "ref: refs/heads/main\n");
+      await writeFile(path.join(cwd, ".git"), `gitdir: ${git}\n`);
+      await writeFile(path.join(git, "HEAD"), "ref: refs/heads/work\n");
+      await writeFile(path.join(git, "gitdir"), path.join(cwd, ".git"));
+      await writeFile(path.join(git, "commondir"), "../..");
+      await appendFile(
+        path.join(home, "config.toml"),
+        `\n[projects.${JSON.stringify(main)}]\ntrust_level="trusted"\n`,
+      );
+      await mkdir(path.join(main, ".codex"));
+      await mkdir(path.join(cwd, ".codex"));
+      await writeFile(path.join(cwd, ".codex/config.toml"), 'approval_policy = "never"');
+      await writeFile(
+        path.join(main, ".codex/config.toml"),
+        competing
+          ? '[[hooks.PreToolUse]]\nmatcher="Bash"\n[[hooks.PreToolUse.hooks]]\ntype="command"\ncommand="exit 0"'
+          : 'approval_policy = "untrusted"',
+      );
+      const proxy = await startResponsesTestProxy({ responseBodies: [call("check"), done] });
+      const spy = appServerSpy();
+      const confirm = jest.fn(() => false);
+      const original = process.cwd();
+      try {
+        process.chdir(main);
+        const result = thread(proxy.url).run("Inspect", {
+          toolConfirmation: { confirm },
+          signal: AbortSignal.timeout(20000),
+        });
+        if (competing) {
+          await expect(result).rejects.toThrow(/exact trusted SDK PreToolUse hook/);
+          expect(spy.params("thread/start")).toHaveLength(0);
+          expect(spy.params("turn/start")).toHaveLength(0);
+          expect(confirm).not.toHaveBeenCalled();
+          expect(proxy.requests).toHaveLength(0);
+        } else {
+          await result;
+          expect(spy.params("thread/start")).toHaveLength(1);
+          expect(confirm).toHaveBeenCalledTimes(1);
+          expect(proxy.requests[1]?.body).toContain("Tool use was not confirmed");
+        }
+        expect(spy.cwd).toContain(path.parse(home).root);
+        expect(spy.params("remoteControl/disable")).toEqual(
+          spy.children.map(() => ({ ephemeral: true })),
+        );
+      } finally {
+        process.chdir(original);
+        spy.restore();
+        await proxy.close();
+      }
+    },
+    30000,
+  );
 
   it("does not cache a tool catalog for an ephemeral confirmation thread", async () => {
     const { thread } = await fixture();

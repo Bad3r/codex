@@ -412,6 +412,77 @@ it("sets a custom provider's key header without exposing the key to the CLI envi
   }
 }, 20000);
 
+it.each([
+  { provider: "openai", next: "other", login: "saved API key", expected: "Bearer env-key" },
+  { provider: "original", next: "other", login: "signed out", expected: "Bearer env-key" },
+  { provider: "original", next: "other", login: "workspace", expected: "blocked" },
+  { provider: "other", next: "openai", login: "workspace", expected: undefined },
+])(
+  "checks the saved $provider login after switching the default to $next ($login)",
+  async ({ provider, next, login, expected }) => {
+    const home = process.env.CODEX_HOME!;
+    const configPath = path.join(home, "config.toml");
+    const authPath = path.join(home, "auth.json");
+    const proxy = await startResponsesTestProxy({
+      responseBodies: ["first", "second"].map((id) =>
+        sse(responseStarted(id), assistantMessage("Hi"), responseCompleted(id)),
+      ),
+      workspaceBundle: () => ({ requirements_toml: { enterprise_managed: [] } }),
+    });
+    const options = {
+      codexPathOverride: codexExecPath,
+      baseUrl: proxy.url,
+      env: {
+        HOME: home,
+        CODEX_HOME: home,
+        PATH: process.env.PATH ?? "",
+        CODEX_API_KEY: "env-key",
+        // Keep background HTTPS requests on loopback during account checks.
+        HTTPS_PROXY: proxy.url,
+        NO_PROXY: "127.0.0.1,localhost",
+      },
+      config: {
+        chatgpt_base_url: proxy.url + "/backend-api/",
+        model_providers: {
+          original: { name: "Original", base_url: proxy.url, requires_openai_auth: true },
+          other: { name: "Other", base_url: proxy.url },
+        },
+        features: { api_key_model_discovery: false, plugins: false },
+      },
+    };
+    const config = (name: string) =>
+      `model_provider = "${name}"\ncli_auth_credentials_store = "file"\n`;
+    try {
+      await writeFile(configPath, config(provider));
+      const thread = new Codex({ ...options, apiKey: "first-key" }).startThread({
+        model: "fixture",
+      });
+      const turn = { signal: AbortSignal.timeout(15000) };
+      await thread.run("first", turn);
+      await thread.close();
+
+      await writeFile(configPath, config(next));
+      const saved =
+        login === "workspace" ? workspaceLogin() : JSON.stringify({ OPENAI_API_KEY: "saved-key" });
+      if (login !== "signed out") await writeFile(authPath, saved);
+      const resumed = new Codex(options).resumeThread(thread.id!);
+      const run = resumed.run("second", turn);
+      if (expected === "blocked") {
+        await expect(run).rejects.toThrow(/CODEX_API_KEY.*apiKey/);
+        expect(proxy.requests).toHaveLength(1);
+      } else {
+        expect((await run).finalResponse).toBe("Hi");
+        expect(proxy.requests).toHaveLength(2);
+        expect(proxy.requests[1]?.headers.authorization).toBe(expected);
+      }
+      await resumed.close();
+      if (login !== "signed out") expect(await readFile(authPath, "utf8")).toBe(saved);
+    } finally {
+      await proxy.close();
+    }
+  },
+);
+
 it.each([false, true])(
   "uses saved env_key after switching the default to OpenAI (requires_openai_auth=%s)",
   resumeWithProvider,
@@ -543,6 +614,7 @@ it.each([
 
 it.each([
   { kind: "bearer", key: "login", expected: true },
+  { kind: "invalid caller config", key: "login", expected: true },
   { kind: "header", key: "login", expected: true, version: "1.10.0" },
   { kind: "stdio", key: "login", expected: true, version: "1.0.0" },
   { kind: "unrelated", key: "login", expected: false },
@@ -550,9 +622,17 @@ it.each([
   { kind: "disabled", key: "login", expected: false },
   { kind: "bearer", key: "other", expected: false },
   { kind: "stdio", key: undefined, expected: false },
+  { kind: "invalid HTTP", key: "login", expected: true, agentUrl: "http://other.test/mcp" },
+  { kind: "loopback HTTP", key: "login", expected: false, agentUrl: "http://127.0.0.1:1/mcp" },
+  { kind: "invalid stdio", key: "login", expected: true, agentCommand: process.execPath },
+  { kind: "valid stdio", key: "login", expected: false, agentCommand: "fixture" },
+  { kind: "disabled fallback", key: "login", expected: false, agentCommand: process.execPath },
+  { kind: "remote stdio", key: "login", expected: false, agentCommand: "fixture" },
+  { kind: "invalid disabled stdio", key: "login", expected: true, agentCommand: process.execPath },
+  { kind: "valid disabled stdio", key: "login", expected: false, agentCommand: "fixture" },
 ])(
   "checks the inherited key for $kind plugin MCP ($key)",
-  async ({ kind, key, expected, version = "local" }) => {
+  async ({ kind, key, expected, agentUrl, agentCommand, version = "local" }) => {
     const home = await realpath(process.env.CODEX_HOME!);
     const root = path.join(home, "plugins/cache/test/demo");
     const dir = path.join(root, version);
@@ -564,15 +644,22 @@ it.each([
       await writeFile(path.join(root, ".git/HEAD"), "ref: refs/heads/main\n");
     }
     await mkdir(path.join(dir, ".codex-plugin"), { recursive: true });
+    const globalPlugins: Record<string, string> = {
+      header: '[plugins."aaa@test"]\nenabled=true\n',
+      "remote stdio": '[plugins."aaa@test"]\nenabled=true\nremote_plugin_id="synthetic"\n',
+      "disabled fallback": '[plugins."demo@test"]\nenabled=true\nmcp_servers.lookup.enabled=true\n',
+    };
     await writeFile(
       path.join(home, "config.toml"),
       [project, caller]
         .map((root) => `[projects.${JSON.stringify(root)}]\ntrust_level="trusted"\n`)
-        .join("") + (kind === "header" ? '[plugins."aaa@test"]\nenabled=true\n' : ""),
+        .join("") + (globalPlugins[kind] ?? ""),
     );
     await writeFile(
       path.join(caller, ".codex/config.toml"),
-      `features.plugins=false
+      kind === "invalid caller config"
+        ? 'approval_policy="untrusted"'
+        : `features.plugins=false
 [plugins."demo@test"]
 mcp_servers.lookup.enabled=false
 [mcp_servers.lookup]
@@ -589,15 +676,33 @@ enabled=${kind === "header"}
         JSON.stringify({ name: "aaa", mcpServers: { lookup: { url: "https://other.test" } } }),
       );
     }
+    // The CLI skips invalid commands and URLs before it chooses a server by name.
+    if (agentUrl || agentCommand) {
+      const other = path.join(home, "plugins/cache/test/aaa/local");
+      const schema = "https://agent-plugins.org/schemas/1.0.0/";
+      await mkdir(other, { recursive: true });
+      await writeFile(
+        path.join(other, "plugin.json"),
+        JSON.stringify({ $schema: schema + "plugin.schema.json", name: "aaa" }),
+      );
+      const lookup = agentCommand
+        ? { type: "stdio", command: agentCommand }
+        : { type: "streamable-http", url: agentUrl };
+      await writeFile(
+        path.join(other, "mcp.json"),
+        JSON.stringify({ $schema: schema + "mcp.schema.json", mcpServers: { lookup } }),
+      );
+    }
     // Without a target override, the active declaration wins over the caller's setting.
     const override = ["header", "stdio", "inactive"].includes(kind)
       ? ""
-      : `mcp_servers.lookup.enabled=${kind !== "disabled"}`;
+      : `mcp_servers.lookup.enabled=${kind !== "disabled" && kind !== "disabled fallback"}`;
     await writeFile(
       path.join(project, ".codex/config.toml"),
       `features.plugins=true
 [plugins."aaa@test"]
-enabled=false
+enabled=${!!(agentUrl || agentCommand)}
+${kind.endsWith("disabled stdio") ? "mcp_servers.lookup.enabled=false" : ""}
 [plugins."demo@test"]
 mcp_servers.off.enabled=false
 ${override}

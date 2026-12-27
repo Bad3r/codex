@@ -1,4 +1,5 @@
 import { EventEmitter, once } from "node:events";
+import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { expect, it, jest } from "@jest/globals";
@@ -6,8 +7,10 @@ import { expect, it, jest } from "@jest/globals";
 import { CodexCli } from "../src/cli";
 import type { CodexOptions } from "../src/codexOptions";
 import type { FunctionTool } from "../src/functionTools";
-import { TurnFailedError } from "../src/index";
+import { type StructuredRunOptions, TurnFailedError } from "../src/index";
 import { Thread } from "../src/thread";
+import type { TurnOptions } from "../src/turnOptions";
+import type { UserInputHandler, UserInputRequest } from "../src/userInput";
 import { codexExecPath } from "./testCodex";
 
 function fakeServer(
@@ -83,14 +86,14 @@ function fakeServer(
     }
     if (id === "turn/start" && !deferTurnReply) receive({ id, result: { turn } });
     if (id === "initialize") {
-      receive({ id, result: { codexHome: process.env.CODEX_HOME } });
+      receive({ id, result: { codexHome: cli.options.env?.CODEX_HOME ?? process.env.CODEX_HOME } });
       if (startup) receive(startup);
     }
     if (id === "thread/start" || id === "thread/resume") {
       if (id === "thread/resume" && resume.deferred) return;
       const thread = { id: request.params.threadId ?? newId };
       const result = id === "thread/resume" ? { thread, ...resume } : (startResult ?? { thread });
-      receive({ id, result });
+      receive({ id, result: { cwd: "/", ...result } });
     }
   });
   child.stdin.on("finish", () => setImmediate(() => child.emit("close", 0)));
@@ -565,6 +568,23 @@ it("claims an isolated job before checking the signal for queued text", async ()
     }),
   ).rejects.toThrow("Signal unavailable");
   await expect(thread.run("Retry", { tools })).rejects.toThrow("Start a new thread");
+  expect(requests).toHaveLength(0);
+});
+
+it("claims an isolated job before reading structured output callbacks", async () => {
+  const { thread, requests } = isolatedServer(confirmation);
+  thread.queueContext("Private context");
+  await expect(
+    thread.run("Lookup", {
+      tools: [new Lookup("read")],
+      outputSchema: { type: "object" },
+      parseOutput: (value) => value,
+      get repairOutput(): never {
+        throw new Error("Repair unavailable");
+      },
+    }),
+  ).rejects.toThrow("Repair unavailable");
+  await expect(thread.run("Retry")).rejects.toThrow("Start a new thread");
   expect(requests).toHaveLength(0);
 });
 
@@ -1153,6 +1173,221 @@ it.each([undefined, "1.2.3-alpha.4"])("initializes with SDK build version %s", a
   }
 });
 
+const requiredCommand = { command: "check", matcher: "^Bash$" };
+const pinnedHook = {
+  ...requiredCommand,
+  pin: { key: "key", hash: "sha256:" + "a".repeat(64) },
+};
+
+it.each([requiredCommand, pinnedHook])(
+  "rejects a required session hook before launching an isolated job (%j)",
+  async (hook) => {
+    const { cli, thread, start } = isolatedServer(confirmation);
+    cli.options.requiredPreToolUseHook = hook;
+    const tools = [new Lookup("read")];
+    await expect(thread.run("Private prompt", { tools })).rejects.toThrow(
+      "Cannot use requiredPreToolUseHook with isolatedDynamicTools",
+    );
+    await expect(thread.run("Retry", { tools })).rejects.toThrow("Start a new thread");
+    expect(start).not.toHaveBeenCalled();
+  },
+);
+
+it.each([requiredCommand, pinnedHook])(
+  "rejects a required session hook with tool confirmation before launch (%j)",
+  async (hook) => {
+    const { thread, start } = fakeServer(null, undefined, "thread", undefined, {
+      requiredPreToolUseHook: hook,
+    });
+    const confirm = jest.fn(() => true);
+    const { events } = await thread.runStreamed("Private prompt", {
+      toolConfirmation: { confirm },
+    });
+    await expect(events.next()).rejects.toThrow(
+      "Cannot use requiredPreToolUseHook with toolConfirmation",
+    );
+    expect(start).not.toHaveBeenCalled();
+    expect(confirm).not.toHaveBeenCalled();
+  },
+);
+
+function hookList(trustStatus = "trusted") {
+  const hook = {
+    ...requiredCommand,
+    key: pinnedHook.pin.key,
+    currentHash: pinnedHook.pin.hash,
+    source: "sessionFlags",
+    eventName: "preToolUse",
+    handlerType: "command",
+    async: false,
+    enabled: true,
+    trustStatus,
+  };
+  return { id: "hooks/list", result: { data: [{ hooks: [hook], errors: [] }] } };
+}
+
+it("keeps the required command and nested pin with the client that received them", () => {
+  const requiredPreToolUseHook = structuredClone(pinnedHook);
+  const cli = new CodexCli({ codexPathOverride: "unused", requiredPreToolUseHook });
+  requiredPreToolUseHook.command = "other";
+  requiredPreToolUseHook.pin.hash = "sha256:" + "b".repeat(64);
+  expect(cli.options.requiredPreToolUseHook).toEqual(pinnedHook);
+});
+
+it.each([true, false])(
+  "checks the hook on a Code Mode resume with a rules warning during catalog lookup (%s)",
+  async (warn) => {
+    const { thread, cli, child, config, resume, receive, requests } = fakeServer("thread");
+    cli.options.requiredPreToolUseHook = pinnedHook;
+    const catalog = path.join(process.env.CODEX_HOME!, "catalog.json");
+    await writeFile(
+      catalog,
+      JSON.stringify({ models: [{ slug: "sample", tool_mode: "code_mode" }] }),
+    );
+    config.model_catalog_json = catalog;
+    resume.deferred = true;
+    const { events } = await thread.runStreamed("Resume");
+    const first = events.next();
+    await new Promise(setImmediate);
+    expect(requests.at(-1)?.method).toBe("thread/resume");
+    const nextRequest = once(child.stdin, "data");
+    receive({
+      id: "thread/resume",
+      result: { thread: { id: "thread" }, model: "sample", cwd: process.cwd() },
+    });
+    if (warn) {
+      receive({
+        method: "configWarning",
+        params: {
+          summary: "Error parsing rules; custom rules not applied.",
+          path: path.resolve(".codex/rules/default.rules"),
+        },
+      });
+    }
+    await nextRequest;
+    expect(requests.at(-1)).toMatchObject({ method: "hooks/list", params: { threadId: "thread" } });
+    receive(hookList());
+    if (warn) {
+      await expect(first).rejects.toThrow("Error loading rules");
+      expect(requests.map((r) => r.method)).not.toContain("turn/start");
+    } else {
+      expect((await first).value).toMatchObject({ type: "thread.started" });
+      receive(completed);
+      expect((await events.next()).value).toMatchObject({ type: "turn.completed" });
+      expect(child.stdin.writableEnded).toBe(false);
+      await thread.close();
+      await events.return(undefined);
+    }
+    expect(child.stdin.writableEnded).toBe(true);
+  },
+);
+
+it("keeps warnings for the new thread while checking the required hook", async () => {
+  const { cli, thread, requests, receive } = fakeServer();
+  cli.options.requiredPreToolUseHook = pinnedHook;
+  const { events } = await thread.runStreamed("Hello");
+  const first = events.next();
+  await new Promise(setImmediate);
+  expect(requests.at(-1)).toMatchObject({ id: "hooks/list", params: { threadId: "thread" } });
+  expect(thread.id).toBeNull();
+  receive({ method: "warning", params: { threadId: "other", message: "unrelated" } });
+  receive({ method: "warning", params: { threadId: "thread", message: "check settings" } });
+  receive(hookList());
+  expect((await first).value).toMatchObject({ type: "thread.started" });
+  receive(completed);
+  expect((await events.next()).value).toMatchObject({
+    type: "item.completed",
+    item: { severity: "warning", message: "check settings" },
+  });
+  expect((await events.next()).value).toMatchObject({ type: "turn.completed" });
+  expect((await events.next()).done).toBe(true);
+});
+
+it("checks the loaded hook again before sending a prompt to a retained server", async () => {
+  const server = fakeServer();
+  const { cli, thread, requests, receive, start } = server;
+  cli.options.requiredPreToolUseHook = pinnedHook;
+  const first = thread.run("Start");
+  await new Promise(setImmediate);
+  receive(hookList());
+  await new Promise(setImmediate);
+  receive(command("item/started"));
+  receive(completed);
+  await first;
+
+  const resumed = new Thread(cli, { skipGitRepoCheck: true }, thread.id);
+  const blocked = resumed.run("Do not send");
+  await new Promise(setImmediate);
+  expect(requests.at(-1)).toMatchObject({ method: "hooks/list", params: { threadId: "thread" } });
+  receive(hookList("untrusted"));
+  await expect(blocked).rejects.toThrow("not trusted");
+  expect(requests.filter((r) => r.method === "turn/start")).toHaveLength(1);
+
+  await resumed.close();
+  expect(server.child.stdin.writableEnded).toBe(false);
+  const retry = thread.run("Read the output");
+  await new Promise(setImmediate);
+  receive(hookList());
+  await new Promise(setImmediate);
+  expect(requests.filter((r) => r.method === "turn/start")).toHaveLength(2);
+  receive(completed);
+  await retry;
+  expect(start).toHaveBeenCalledTimes(1);
+  await thread.close();
+});
+
+it("discards a retained server if rules fail during the hook check", async () => {
+  const server = fakeServer();
+  await leaveCommandRunning(server);
+  server.cli.options.requiredPreToolUseHook = pinnedHook;
+  const run = server.thread.run("Do not send");
+  await new Promise(setImmediate);
+  server.receive({
+    method: "configWarning",
+    params: {
+      summary: "Error parsing rules; custom rules not applied.",
+      path: path.resolve(".codex/rules/default.rules"),
+    },
+  });
+  server.receive(hookList());
+  await expect(run).rejects.toThrow("Error loading rules");
+  expect(server.child.stdin.writableEnded).toBe(true);
+  expect(server.requests.filter((r) => r.method === "turn/start")).toHaveLength(1);
+});
+
+it("does not reuse a server with an outstanding hook check after abort", async () => {
+  const server = fakeServer();
+  await leaveCommandRunning(server);
+  server.cli.options.requiredPreToolUseHook = pinnedHook;
+  const controller = new AbortController();
+  const run = server.thread.run("Cancel", { signal: controller.signal });
+  await new Promise(setImmediate);
+  expect(server.requests.at(-1)?.method).toBe("hooks/list");
+  controller.abort();
+  await expect(run).rejects.toMatchObject({ name: "AbortError" });
+  expect(server.child.stdin.writableEnded).toBe(true);
+  expect(server.requests.filter((r) => r.method === "turn/start")).toHaveLength(1);
+});
+
+it("inspects without claiming a retained server or resuming its thread", async () => {
+  const server = fakeServer();
+  await leaveCommandRunning(server);
+  const inspection = fakeServer();
+  server.start.mockImplementationOnce(inspection.start.getMockImplementation()!);
+  server.cli.options.requiredPreToolUseHook = requiredCommand;
+  const review = server.thread.run("Do not send");
+  await new Promise(setImmediate);
+  expect(inspection.requests.at(-1)).toMatchObject({
+    method: "hooks/list",
+    params: { cwds: [process.cwd()] },
+  });
+  inspection.receive(hookList());
+  await expect(review).rejects.toMatchObject({ name: "PreToolUseHookReviewError" });
+  expect(inspection.requests.some((r) => r.method?.startsWith("thread/"))).toBe(false);
+  expect(server.child.stdin.writableEnded).toBe(false);
+  await server.thread.close();
+});
+
 it("rejects confirmation on an isolated job before launch and consumes its one attempt", async () => {
   const { thread, start } = isolatedServer(confirmation);
   const tools = [new Lookup("read")];
@@ -1195,6 +1430,26 @@ it("rejects host functions that could look like built-ins in a confirmation prom
     }),
   ).rejects.toThrow("host functions");
   expect(start).not.toHaveBeenCalled();
+});
+
+it("keeps tool confirmation enabled when a structured output getter changes the options", async () => {
+  const { thread, start } = fakeServer();
+  const parse = jest.fn((value: unknown) => value);
+  const repair = jest.fn(() => "{}");
+  const options: StructuredRunOptions<unknown> = {
+    tools: [new Lookup("read")],
+    toolConfirmation: { confirm: () => true },
+    outputSchema: { type: "object" },
+    get parseOutput() {
+      this.toolConfirmation = undefined;
+      return parse;
+    },
+    repairOutput: repair,
+  };
+  await expect(thread.run("Lookup", options)).rejects.toThrow("host functions");
+  expect(start).not.toHaveBeenCalled();
+  expect(parse).not.toHaveBeenCalled();
+  expect(repair).not.toHaveBeenCalled();
 });
 
 it.each(["paired", "unsupported", "delayed", "changed"] as const)(
@@ -1273,6 +1528,27 @@ it("delivers startup warnings after thread.started and before the first turn", a
   });
   expect((await events.next()).value).toMatchObject({ type: "turn.completed" });
   expect((await events.next()).done).toBe(true);
+});
+
+it("exposes the page URL and results on streamed web searches", async () => {
+  const { thread, receive } = fakeServer();
+  const { events } = await thread.runStreamed("Open the page");
+  await events.next();
+  const url = "https://example.com/docs";
+  const results = [{ title: "Docs" }];
+  const action = { type: "openPage", url };
+  const item = { type: "webSearch", id: "search", query: url, action, results };
+  receive({ method: "item/completed", params: { threadId: "thread", turnId: turn.id, item } });
+  receive(completed);
+
+  const pages = [];
+  for await (const event of events) {
+    if (event.type !== "item.completed" || event.item.type !== "web_search") continue;
+    if (event.item.action?.type === "open_page") {
+      pages.push({ url: event.item.action.url, results: event.item.results });
+    }
+  }
+  expect(pages).toEqual([{ url, results }]);
 });
 
 it("pauses a slow reader's stream and drains every item in order", async () => {
@@ -1664,6 +1940,46 @@ it("streams lazily and closes the connection if the reader stops early", async (
   });
 });
 
+it.each(["server event", "notification handler"])(
+  "closes an ordinary stream while the next read waits for a %s",
+  async (waitingFor) => {
+    const { thread, child, receive, requests } = fakeServer();
+    const onNotification = jest.fn(() => new Promise<void>(() => {}));
+    const notify = waitingFor === "notification handler";
+    const { events } = await thread.runStreamed("Hello", notify ? { onNotification } : {});
+    await events.next();
+    const reading = events.next();
+    if (notify) receive(started);
+    await new Promise(setImmediate);
+    expect(onNotification).toHaveBeenCalledTimes(notify ? 1 : 0);
+
+    const closing = events.return(undefined);
+    expect(requests.at(-1)?.method).toBe("turn/interrupt");
+    await closing;
+    expect((await reading).done).toBe(true);
+    expect(child.stdin.writableEnded).toBe(true);
+  },
+);
+
+it("finishes early iterator cleanup even if an extra descriptor prevents close", async () => {
+  const { child, thread } = fakeServer();
+  child.stdin.removeAllListeners("finish");
+  const { events } = await thread.runStreamed("Hello");
+  await events.next();
+  jest.useFakeTimers({ doNotFake: ["nextTick", "setImmediate"] });
+  try {
+    const stopping = events.return(undefined);
+    child.emit("exit", 0);
+    await jest.advanceTimersByTimeAsync(3000);
+    await expect(stopping).resolves.toMatchObject({ done: true });
+    expect(child.kill).not.toHaveBeenCalled();
+    expect(child.stdout.destroyed).toBe(true);
+    expect(child.stderr.destroyed).toBe(true);
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
 it("delivers turn.failed before rejecting the next read even if the server exits cleanly", async () => {
   const { thread, receive } = fakeServer();
   const { events } = await thread.runStreamed("Hello");
@@ -2045,6 +2361,279 @@ it("cancels elicitation and never grants approvals while streaming", async () =>
   await events.return(undefined);
 });
 
+const question = {
+  id: "color",
+  header: "Palette",
+  question: "Which color?",
+  isOther: false,
+  isSecret: false,
+  options: [{ label: "Blue", description: "Ocean blue" }],
+};
+const ask = {
+  id: 0,
+  method: "item/tool/requestUserInput",
+  params: {
+    threadId: "thread",
+    turnId: turn.id,
+    itemId: "palette",
+    isBlocking: true,
+    autoResolutionMs: null,
+    questions: [question],
+  } satisfies UserInputRequest,
+};
+
+it("leaves questions unsupported unless this run opted in", async () => {
+  const { thread, requests, receive } = fakeServer();
+  const options: { onUserInput?: UserInputHandler } = {};
+  const { events } = await thread.runStreamed("Hello", options);
+  options.onUserInput = jest.fn(() => ({ color: "Blue" }));
+  await events.next();
+  receive(ask);
+  expect(requests.at(-1)).toMatchObject({ id: 0, error: { code: -32601 } });
+  await events.return(undefined);
+  expect(options.onUserInput).not.toHaveBeenCalled();
+});
+
+it.each(["run", "runStreamed"])(
+  "does not replay queued text after a failed question getter in %s",
+  async (method) => {
+    const { thread, requests, receive } = fakeServer();
+    thread.queueContext("Private context");
+    let reads = 0;
+    const options = {
+      get onUserInput(): never {
+        reads++;
+        throw new Error("Questions unavailable");
+      },
+    };
+    if (method === "run") {
+      await expect(thread.run("Ask", options)).rejects.toThrow("Questions unavailable");
+    } else {
+      const { events } = await thread.runStreamed("Ask", options);
+      await expect(events.next()).rejects.toThrow("Questions unavailable");
+    }
+    expect(reads).toBe(1);
+    const { events } = await thread.runStreamed("Continue");
+    await events.next();
+    receive(completed);
+    await events.return(undefined);
+    expect(JSON.stringify(requests)).not.toContain("Private context");
+  },
+);
+
+it.each(["run", "runStreamed"])(
+  "keeps questions disabled for isolated jobs with %s",
+  async (mode) => {
+    const { thread, requests, receive, child } = isolatedServer(confirmation);
+    const options = {
+      tools: [new Lookup("read")],
+      get onUserInput(): UserInputHandler {
+        throw new Error("No question handler available");
+      },
+    };
+    const events =
+      mode === "runStreamed" ? (await thread.runStreamed("Lookup", options)).events : undefined;
+    const run = events ? events.next() : thread.run("Lookup", options);
+    await new Promise(setImmediate);
+    receive(ask);
+    receive(completed);
+    await run;
+    await events?.return(undefined);
+    expect(requests.find((r) => r.method === "thread/start")?.params).not.toMatchObject({
+      config: { "features.default_mode_request_user_input": true },
+    });
+    expect(requests.at(-1)).toMatchObject({ id: 0, error: { code: -32601 } });
+    expect(child.stdin.writableEnded).toBe(true);
+  },
+);
+
+it("uses only the current run's handler while keeping a command alive", async () => {
+  const { thread, start, requests, receive } = fakeServer();
+  const first = jest.fn(() => ({ color: "Blue" }));
+  const second = jest.fn(() => null);
+  try {
+    for (const onUserInput of [first, second, undefined]) {
+      const { events } = await thread.runStreamed("Continue", { onUserInput });
+      await events.next();
+      if (onUserInput === first) receive(command("item/started"));
+      receive(ask);
+      await new Promise(setImmediate);
+      receive(completed);
+      for await (const event of events) {
+        if (event.type === "turn.completed") break;
+      }
+    }
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).toHaveBeenCalledTimes(1);
+    expect(requests.filter((r) => !r.method)).toEqual([
+      { id: 0, result: { answers: { color: { answers: ["Blue"] } } } },
+      { id: 0, result: { answers: {} } },
+      { id: 0, error: { code: -32601, message: "Unsupported request" } },
+    ]);
+  } finally {
+    await thread.close();
+  }
+});
+
+it("closes a pending prompt even when a notification handler is still running", async () => {
+  const { thread, receive, requests } = fakeServer();
+  const onNotification = jest.fn(() => new Promise<void>(() => {}));
+  const onUserInput = jest.fn<UserInputHandler>(() => new Promise(() => {}));
+  const { events } = await thread.runStreamed("Hello", { onUserInput, onNotification });
+  await events.next();
+  const pending = events.next();
+  receive(started);
+  receive(ask);
+  await new Promise(setImmediate);
+  expect(onNotification).toHaveBeenCalledTimes(1);
+  const signal = onUserInput.mock.calls[0]![1];
+  expect(signal.aborted).toBe(false);
+  await events.return(undefined);
+  expect((await pending).done).toBe(true);
+  expect(signal.aborted).toBe(true);
+  expect(requests.filter((r) => !r.method)).toEqual([]);
+});
+
+it("only shows unresolved questions for the turn admitted on resume", async () => {
+  const { thread, requests, receive, delayTurnReply } = fakeServer("thread");
+  delayTurnReply();
+  const onUserInput = jest.fn(() => ({ color: "Blue" }));
+  const options = { onUserInput };
+  const { events } = await thread.runStreamed("Hello", options);
+  // Another run may reuse the options before the first read starts this turn.
+  options.onUserInput = jest.fn(() => ({ color: "Other" }));
+  await events.next();
+  receive({ ...ask, id: "foreign", params: { ...ask.params, threadId: "other" } });
+  receive({ ...ask, id: "queued", params: { ...ask.params, turnId: "earlier" } });
+  receive({ ...ask, id: "resolved" });
+  receive({
+    method: "serverRequest/resolved",
+    params: { threadId: "thread", requestId: "resolved" },
+  });
+  receive(ask);
+  await new Promise(setImmediate);
+  expect(onUserInput).not.toHaveBeenCalled();
+  receive({ id: "turn/start", result: { turn } });
+  await new Promise(setImmediate);
+  expect(onUserInput).toHaveBeenCalledTimes(1);
+  expect(options.onUserInput).not.toHaveBeenCalled();
+  expect(requests.filter((r) => !r.method)).toEqual([
+    { id: "foreign", result: { answers: {} } },
+    { id: "queued", result: { answers: {} } },
+    { id: 0, result: { answers: { color: { answers: ["Blue"] } } } },
+  ]);
+  await events.return(undefined);
+});
+
+it("suppresses late answers after resolution or stream close, even when an ID is reused", async () => {
+  const server = fakeServer();
+  await leaveCommandRunning(server);
+  const { thread, requests, receive } = server;
+  const signals: AbortSignal[] = [];
+  const onUserInput: UserInputHandler = (_, signal) => {
+    signals.push(signal);
+    return new Promise((resolve) => {
+      signal.addEventListener("abort", () => resolve({ color: "Blue" }), { once: true });
+    });
+  };
+  const { events } = await thread.runStreamed("Hello", { onUserInput });
+  await events.next();
+  receive(started);
+  await events.next();
+  receive(ask);
+  receive(ask);
+  await new Promise(setImmediate);
+  const resolve = (threadId: string) =>
+    receive({ method: "serverRequest/resolved", params: { threadId, requestId: 0 } });
+  resolve("other");
+  expect(signals.map((s) => s.aborted)).toEqual([false]);
+  resolve("thread");
+  receive(ask);
+  await new Promise(setImmediate);
+  expect(signals.map((s) => s.aborted)).toEqual([true, false]);
+  // The question can be the only thing blocking a reader's next event.
+  const next = events.next();
+  const closing = events.return(undefined);
+  // The connection still belongs to this turn until the interrupt is acknowledged.
+  await new Promise(setImmediate);
+  expect(requests.at(-1)?.method).toBe("turn/interrupt");
+  receive({ id: "turn/interrupt", result: {} });
+  await closing;
+  expect((await next).done).toBe(true);
+  expect(signals[1]!.aborted).toBe(true);
+  expect(requests.filter((r) => !r.method)).toEqual([]);
+  expect(server.child.stdin.writableEnded).toBe(false);
+  const followUp = thread.run("Poll the command");
+  await new Promise(setImmediate);
+  receive(completed);
+  await followUp;
+  expect(server.start).toHaveBeenCalledTimes(1);
+  await thread.close();
+});
+
+it("validates the original choices and accepts open text keyed by arbitrary question IDs", async () => {
+  const { thread, requests, receive } = fakeServer();
+  const onUserInput = jest
+    .fn<UserInputHandler>()
+    .mockImplementationOnce(({ questions }) => {
+      questions[0]!.isOther = true;
+      return { color: "Other" };
+    })
+    .mockReturnValueOnce({ color: "Blue", ["__proto__"]: "  my note  " })
+    .mockReturnValueOnce({ color: "Blue", ["__proto__"]: " \u0085\n" });
+  const { events } = await thread.runStreamed("Hello", { onUserInput });
+  await events.next();
+  receive(ask);
+  const open = { ...question, id: "__proto__", options: null };
+  const params = { ...ask.params, questions: [question, open] };
+  receive({ ...ask, id: 1, params });
+  receive({ ...ask, id: 2, params });
+  await new Promise(setImmediate);
+  expect(requests.filter((r) => !r.method)).toEqual([
+    { id: 0, result: { answers: {} } },
+    {
+      id: 1,
+      result: {
+        answers: { color: { answers: ["Blue"] }, ["__proto__"]: { answers: ["  my note  "] } },
+      },
+    },
+    { id: 2, result: { answers: {} } },
+  ]);
+  await events.return(undefined);
+});
+
+it("skips malformed questions and invalid replies without sending partial answers", async () => {
+  const { thread, requests, receive } = fakeServer();
+  const onUserInput = jest
+    .fn<UserInputHandler>()
+    .mockReturnValueOnce(null)
+    .mockReturnValueOnce({})
+    .mockReturnValueOnce({ color: "Blue", extra: "private" })
+    .mockReturnValueOnce({ color: "  " })
+    .mockReturnValueOnce({ color: "\ud800" })
+    .mockReturnValueOnce({ color: "blue" })
+    .mockImplementationOnce(async () => {
+      throw new Error("private");
+    });
+  const { events } = await thread.runStreamed("Hello", { onUserInput });
+  await events.next();
+  receive({ ...ask, id: false });
+  receive({ ...ask, id: "duplicate", params: { ...ask.params, questions: [question, question] } });
+  receive({
+    ...ask,
+    id: "malformed",
+    params: { ...ask.params, questions: [{ ...question, isSecret: null }] },
+  });
+  for (let id = 0; id < 7; id++) receive({ ...ask, id });
+  await new Promise(setImmediate);
+  expect(onUserInput).toHaveBeenCalledTimes(7);
+  const replies = requests.filter((r) => !r.method);
+  expect(replies).toHaveLength(9);
+  for (const { id } of replies) expect(replies).toContainEqual({ id, result: { answers: {} } });
+  await events.return(undefined);
+});
+
 it.each(["exit", "eof", "malformed"])("rejects %s before completion", async (reason) => {
   const { child, thread } = fakeServer();
   const { events } = await thread.runStreamed("Hello");
@@ -2249,6 +2838,11 @@ const waitCases = [
   "resumed interrupted",
   "resumed omitted",
   "resumed disabled at origin",
+  "namespaced",
+  "resumed namespaced",
+  "resumed namespaced buffered",
+  "resumed namespace collision",
+  "namespace mismatch",
 ] as const;
 it.each(waitCases)(
   "routes a yielded cell's host call to the current handler (%s)",
@@ -2262,6 +2856,9 @@ it.each(waitCases)(
     const original = jest.fn(() => "old");
     const current = jest.fn(() => "new");
     const tool = { name: "lookup", description: "Lookup", inputSchema: { type: "object" } };
+    const scoped = { ...tool, namespace: { name: "lookup", description: "Lookups" } };
+    const namespaced = mode.includes("namespaced") || mode === "namespace mismatch";
+    const tools = namespaced ? [tool, scoped] : [tool];
     delayTurnReply();
     function raw(turnId: string, item: object) {
       if (resumed) return; // thread/resume omits raw calls and outputs.
@@ -2275,11 +2872,11 @@ it.each(waitCases)(
     }
     for (const cell of ["1", "2"]) {
       const id = "turn-" + cell;
+      let enabled = tools;
+      if (cell === "1" && mode === "resumed disabled at origin") enabled = [];
+      if (cell === "1" && mode === "resumed namespace collision") enabled = [scoped];
       const options = {
-        tools:
-          mode === "resumed disabled at origin" && cell === "1"
-            ? []
-            : [{ ...tool, execute: original }],
+        tools: enabled.map((t) => ({ ...t, execute: original })),
       };
       const buffered =
         cell === "1" && (mode.endsWith("buffered") || mode === "resumed interrupted");
@@ -2324,15 +2921,20 @@ it.each(waitCases)(
     }
 
     const next = thread.run("Wait", {
-      tools: mode.endsWith("omitted") ? [] : [{ ...tool, execute: current }],
+      tools: mode.endsWith("omitted") ? [] : tools.map((t) => ({ ...t, execute: current })),
     });
     await new Promise(setImmediate);
     receive({ id: "turn/start", result: { turn: { ...turn, id: "next" } } });
     function call(id: number, startTurn = "turn-1", sentId = id, origin = "turn-1") {
       const callId = "exec-00000000-0000-4000-8000-" + String(id).padStart(12, "0");
       const params = { threadId, turnId: startTurn };
-      const fields = { tool: "lookup", arguments: { id }, namespace: null };
+      const fields = {
+        tool: "lookup",
+        arguments: { id },
+        namespace: namespaced ? scoped.namespace.name : null,
+      };
       const item = { type: "dynamicToolCall", id: callId, status: "inProgress", ...fields };
+      if (mode === "namespace mismatch") item.namespace = null;
       if (startTurn) receive({ method: "item/started", params: { ...params, item } });
       receive({
         id,
@@ -2474,6 +3076,7 @@ it.each(waitCases)(
     const accepted =
       mode === "wait" ||
       mode === "resumed" ||
+      mode.endsWith("namespaced") ||
       mode.startsWith("functions.") ||
       mode.endsWith("buffered");
     expect(current).toHaveBeenCalledTimes(accepted ? 1 : 0);
@@ -2563,9 +3166,14 @@ function toolCall(tool: string, callId: string) {
 
 it("admits consecutive readers together but never skips a queued writer", async () => {
   const { thread, receive, requests, started, pending, read, write } = queuedToolServer();
-  const { events } = await thread.runStreamed("Update", { tools: [read, write] });
+  const namespace = { name: "stock", description: "Inventory" };
+  const scoped = { ...read, name: write.name, namespace, deferLoading: true };
+  const { events } = await thread.runStreamed("Update", { tools: [read, write, scoped] });
   await events.next();
-  receive(toolCall("read", "one"));
+  const start = requests.find((r) => r.method === "thread/start");
+  expect(JSON.stringify(start?.params)).not.toContain("readOnly");
+  const one = toolCall(scoped.name, "one");
+  receive({ ...one, params: { ...one.params, namespace: namespace.name } });
   receive(toolCall("read", "two"));
   receive(toolCall("write", "failure"));
   receive(toolCall("write", "update"));
@@ -2774,6 +3382,39 @@ class Lookup {
   }
 }
 
+it("checks the hook after refreshing tool grants and restores the owner on denial", async () => {
+  const server = fakeServer("thread");
+  const { thread, cli, requests, receive, resume, child } = server;
+  resume.dynamicToolRegistrations = [];
+  await leaveCommandRunning(server);
+
+  cli.options.requiredPreToolUseHook = pinnedHook;
+  resume.dynamicToolRegistrations = [{ name: "lookup" }];
+  const other = new Thread(cli, { skipGitRepoCheck: true }, thread.id);
+  const before = requests.length;
+  const denied = other.run("Do not send", { tools: [new Lookup("denied")] });
+  await new Promise(setImmediate);
+  expect(requests.slice(before).map((r) => r.method)).toEqual(["thread/resume", "hooks/list"]);
+  receive(hookList("untrusted"));
+  await expect(denied).rejects.toThrow("not trusted");
+  await other.close();
+  expect(child.stdin.writableEnded).toBe(false);
+  expect(requests.filter((r) => r.method === "turn/start")).toHaveLength(1);
+
+  // The original handle can use the refreshed grants, but must check the hook again.
+  const after = requests.length;
+  const retry = thread.run("Read the output", { tools: [new Lookup("current")] });
+  await new Promise(setImmediate);
+  expect(requests.slice(after).map((r) => r.method)).toEqual(["hooks/list"]);
+  receive(hookList());
+  await new Promise(setImmediate);
+  expect(requests.at(-1)?.method).toBe("turn/start");
+  receive(completed);
+  await retry;
+  expect(server.start).toHaveBeenCalledTimes(1);
+  await thread.close();
+});
+
 it.each([
   { reason: "ungranted", grants: [] },
   { reason: "in another namespace", grants: [{ namespace: "other", name: "lookup" }] },
@@ -2848,6 +3489,43 @@ it.each([
   await poll;
   expect(server.start).toHaveBeenCalledTimes(1);
   expect(requests.filter((r) => r.method === "thread/resume")).toHaveLength(resumes);
+  await thread.close();
+});
+
+it("keeps the command when a question stream closes during tool registration", async () => {
+  const server = fakeServer("thread");
+  const { thread, cli, receive, requests, resume, child } = server;
+  resume.dynamicToolRegistrations = [];
+  await leaveCommandRunning(server);
+  const other = new Thread(cli, { skipGitRepoCheck: true }, thread.id);
+  resume.deferred = true;
+  const tools = [new Lookup("current")];
+  const onUserInput = jest.fn(() => null);
+  const { events } = await other.runStreamed("Cancelled", { tools, onUserInput });
+  const pending = events.next();
+  await once(child.stdin, "data");
+  expect(requests.at(-1)?.method).toBe("thread/resume");
+  const closing = events.return(undefined);
+  await new Promise(setImmediate);
+  receive(ask);
+  receive({
+    id: "thread/resume",
+    result: { thread: { id: thread.id }, dynamicToolRegistrations: [{ name: "lookup" }] },
+  });
+  await closing;
+  expect((await pending).done).toBe(true);
+  await other.close();
+  expect(onUserInput).not.toHaveBeenCalled();
+  expect(child.stdin.writableEnded).toBe(false);
+  expect(requests.filter((r) => r.method === "turn/start")).toHaveLength(1);
+
+  // The grant belongs to this connection even though the cancelled prompt never ran.
+  const poll = thread.run("Read the final output", { tools });
+  await new Promise(setImmediate);
+  expect(requests.at(-1)?.method).toBe("turn/start");
+  receive(completed);
+  await poll;
+  expect(server.start).toHaveBeenCalledTimes(1);
   await thread.close();
 });
 
@@ -3010,6 +3688,38 @@ it("registers a newly enabled tool on the server holding a resumed command", asy
   await thread.close();
 });
 
+it("checks grants per namespace member before reusing a resumed command", async () => {
+  const server = fakeServer("thread");
+  const { thread, requests, receive, resume } = server;
+  resume.dynamicToolRegistrations = [];
+  await leaveCommandRunning(server);
+
+  const namespace = { name: "north", description: "Northern warehouse." };
+  const tools = ["lookup", "count"].map((name) =>
+    Object.assign(new Lookup(name), { name, namespace, deferLoading: true }),
+  );
+  const grants = tools.map(({ name }) => ({ namespace: namespace.name, name }));
+  resume.dynamicToolRegistrations = [
+    grants[0],
+    { name: "count" },
+    { namespace: "south", name: "count" },
+    { ...grants[1], unavailableOnThread: true },
+  ];
+  const denied = await thread.runStreamed("Use both", { tools });
+  await expect(denied.events.next()).rejects.toThrow('App Server did not grant tool "north.count"');
+  expect(requests.filter((r) => r.method === "turn/start")).toHaveLength(1);
+
+  resume.dynamicToolRegistrations = grants;
+  const next = thread.run("Use both", { tools });
+  await new Promise(setImmediate);
+  receive(completed);
+  await next;
+  const claims = requests.filter((r) => r.method === "thread/resume");
+  expect(claims[2]?.params).toMatchObject({ dynamicToolRegistrations: grants });
+  expect(server.start).toHaveBeenCalledTimes(1);
+  await thread.close();
+});
+
 it("calls execute with the registered tool as its receiver", async () => {
   const { thread, requests, receive } = fakeServer();
   const { events } = await thread.runStreamed("Hello", { tools: [new Lookup("original")] });
@@ -3058,4 +3768,441 @@ it("keeps the matching tools when overlapping starts reply out of order", async 
   expect(requests.find((r) => r.method === "thread/resume")?.params).toMatchObject({
     threadId: slowId,
   });
+});
+
+const formRequest = {
+  method: "mcpServer/elicitation/request",
+  params: {
+    threadId: "thread",
+    turnId: turn.id,
+    mode: "form",
+    serverName: "calendar",
+    message: "Pick a zone",
+    requestedSchema: {
+      type: "object",
+      properties: { zone: { type: "string" } },
+      required: ["zone"],
+    },
+  },
+};
+const cancelled = { action: "cancel", content: null, _meta: null };
+
+it("keeps agent questions and MCP prompts separate when the server reuses a request ID", async () => {
+  const { thread, receive, requests, delayTurnReply } = fakeServer("thread");
+  delayTurnReply();
+  let prompt: AbortSignal | undefined;
+  const onUserInput = jest.fn(() => ({ color: "Blue" }));
+  const { events } = await thread.runStreamed("Continue", {
+    onUserInput,
+    async onMcpElicitation(_, signal) {
+      prompt = signal;
+      await once(signal, "abort");
+      return { action: "accept", content: { zone: "UTC" } };
+    },
+  });
+  await events.next();
+  receive({ id: ask.id, ...formRequest });
+  receive(ask);
+  receive({ id: "turn/start", result: { turn } });
+  await new Promise(setImmediate);
+  expect(prompt?.aborted).toBe(false);
+  expect(onUserInput).not.toHaveBeenCalled();
+
+  receive({ method: "serverRequest/resolved", params: { threadId: "thread", requestId: ask.id } });
+  receive(ask);
+  await new Promise(setImmediate);
+  expect(prompt?.aborted).toBe(true);
+  expect(onUserInput).toHaveBeenCalledTimes(1);
+  expect(requests.filter((r) => !r.method)).toEqual([
+    { id: ask.id, result: { answers: { color: { answers: ["Blue"] } } } },
+  ]);
+  await events.return(undefined);
+});
+
+it.each(["MCP", "question"])(
+  "does not send a default reply over a pending %s request",
+  async (kind) => {
+    const { thread, receive, requests, delayTurnReply } = fakeServer();
+    delayTurnReply();
+    const mcp = { id: ask.id, ...formRequest };
+    const options: TurnOptions =
+      kind === "MCP"
+        ? { onMcpElicitation: () => ({ action: "decline" }) }
+        : { onUserInput: () => ({ color: "Blue" }) };
+    const { events } = await thread.runStreamed("Continue", options);
+    await events.next();
+    const duplicate = kind === "MCP" ? ask : mcp;
+    receive(kind === "MCP" ? mcp : ask);
+    receive({ ...duplicate, params: { ...duplicate.params, threadId: "other" } });
+    receive(duplicate);
+    receive({ id: "turn/start", result: { turn } });
+    receive(duplicate);
+    await new Promise(setImmediate);
+    const result =
+      kind === "MCP"
+        ? { action: "decline", content: null, _meta: null }
+        : { answers: { color: { answers: ["Blue"] } } };
+    expect(requests.filter((r) => !r.method)).toEqual([{ id: ask.id, result }]);
+    await events.return(undefined);
+  },
+);
+
+it("ignores MCP handler getters when claiming an isolated job", async () => {
+  const { thread } = isolatedServer({});
+  const options = {
+    tools: [new Lookup("read")],
+    get onMcpElicitation(): never {
+      throw new Error("Unexpected MCP handler lookup");
+    },
+  };
+  await expect(thread.run("Read", options)).rejects.toThrow("did not confirm isolatedDynamicTools");
+  await expect(thread.run("Retry", options)).rejects.toThrow("Start a new thread");
+});
+
+it("cancels MCP prompts in an isolated job and closes a pending read", async () => {
+  const { thread, requests, receive, delayTurnReply, child } = isolatedServer(confirmation);
+  delayTurnReply();
+  const answer = jest.fn(() => ({ action: "accept", content: { zone: "UTC" } }) as const);
+  let lookup: AbortSignal | undefined;
+  const { events } = await thread.runStreamed("Read", {
+    tools: [
+      {
+        ...new Lookup("read"),
+        async execute(_, { signal }) {
+          lookup = signal;
+          await once(signal, "abort");
+          return "late";
+        },
+      },
+    ],
+    onMcpElicitation: answer,
+  });
+  await events.next();
+  receive({ id: "early", ...formRequest });
+  receive({ id: "turn/start", result: { turn } });
+  receive({ id: "active", ...formRequest });
+  receive({
+    id: "tool",
+    method: "item/tool/call",
+    params: { threadId: "thread", turnId: turn.id, callId: "read", tool: "lookup", arguments: {} },
+  });
+  await new Promise(setImmediate);
+  expect(lookup?.aborted).toBe(false);
+  expect(answer).not.toHaveBeenCalled();
+  expect(requests.slice(-2)).toEqual([
+    { id: "early", result: cancelled },
+    { id: "active", result: cancelled },
+  ]);
+  const pending = events.next();
+  await events.return(undefined);
+  expect((await pending).done).toBe(true);
+  expect(lookup?.aborted).toBe(true);
+  expect(requests).not.toContainEqual(expect.objectContaining({ id: "tool" }));
+  expect(child.stdin.writableEnded).toBe(true);
+});
+
+it("does not opt an existing stream into MCP prompts when the caller reuses its options", async () => {
+  const { thread, receive, requests } = fakeServer();
+  const options: TurnOptions = {};
+  const { events } = await thread.runStreamed("Hello", options);
+  const answer = jest.fn(() => ({ action: "decline" }) as const);
+  options.onMcpElicitation = answer;
+  await events.next();
+  receive({ id: "late", ...formRequest });
+  await new Promise(setImmediate);
+  expect(answer).not.toHaveBeenCalled();
+  expect(requests.at(-1)).toEqual({ id: "late", result: cancelled });
+  await events.return(undefined);
+});
+
+it("waits for the turn ID and only answers live MCP requests from that turn", async () => {
+  const { thread, requests, receive, delayTurnReply } = fakeServer();
+  delayTurnReply();
+  const answer = jest.fn(() => ({ action: "accept", content: { zone: "UTC" } }) as const);
+  const options: TurnOptions = Object.create({ onMcpElicitation: answer });
+  const { events } = await thread.runStreamed("Hello", options);
+  options.onMcpElicitation = () => ({ action: "decline" });
+  options.toolConfirmation = { confirm: () => true };
+  options.signal = AbortSignal.abort();
+  await events.next();
+  for (const [id, overrides] of [
+    ["other", { threadId: "other" }],
+    ["queued", { turnId: "queued" }],
+    ["standalone", { turnId: null }],
+    ["withdrawn", {}],
+    ["live", { _meta: { private: "secret" } }],
+  ] as const) {
+    receive({ ...formRequest, id, params: { ...formRequest.params, ...overrides } });
+  }
+  receive({
+    method: "serverRequest/resolved",
+    params: { threadId: "thread", requestId: "withdrawn" },
+  });
+  await new Promise(setImmediate);
+  expect(answer).not.toHaveBeenCalled();
+  receive({ id: "turn/start", result: { turn } });
+  await new Promise(setImmediate);
+  expect(answer).toHaveBeenCalledTimes(1);
+  expect(answer).toHaveBeenCalledWith(
+    { ...formRequest.params, environmentId: null },
+    expect.any(AbortSignal),
+  );
+  expect(requests.slice(-4)).toEqual([
+    { id: "other", result: cancelled },
+    { id: "queued", result: cancelled },
+    { id: "standalone", result: cancelled },
+    { id: "live", result: { action: "accept", content: { zone: "UTC" }, _meta: null } },
+  ]);
+  await events.return(undefined);
+});
+
+it("keeps reserved confirmations and unsupported forms out of MCP handlers", async () => {
+  const { thread, receive, requests } = fakeServer();
+  const answer = jest.fn(() => ({ action: "accept", content: {} }) as const);
+  const { events } = await thread.runStreamed("Hello", { onMcpElicitation: answer });
+  await events.next();
+  const option = { const: "UTC", title: "Universal time" };
+  const rejected = (field: object) => ({
+    requestedSchema: { type: "object", properties: { zone: field } },
+  });
+  const cases = [
+    { _meta: { codex_approval_kind: "mcp_tool_call" } },
+    { _meta: { codex_approval_kind: "browser_auth" } },
+    { _meta: { codex_request_type: "approval_request" } },
+    { _meta: { codex_strict_auto_review: true } },
+    { _meta: { codex_sensitive_action: true } },
+    { _meta: { _codex_apps: { connector_auth_failure: {} } } },
+    { serverName: "codex_settings" },
+    { mode: "openai/form" },
+    { mode: "openaiForm" },
+    { mode: "url", url: "https://example.\ncom", elicitationId: "login" },
+    { mode: "url", url: "javascript:alert(1)", elicitationId: "login" },
+    { mode: "url", url: "https://user:password@example.com", elicitationId: "login" },
+    { requestedSchema: { type: "object", properties: { apiKey: { type: "string" } } } },
+    rejected({ type: "string", pattern: ".*" }),
+    rejected({ type: "string", oneOf: [option, option] }),
+    rejected({ type: "string", title: "Password" }),
+    { requestedSchema: { type: "object", properties: {}, required: ["missing"] } },
+  ];
+  for (const [id, overrides] of cases.entries()) {
+    receive({ ...formRequest, id, params: { ...formRequest.params, ...overrides } });
+  }
+  await new Promise(setImmediate);
+  expect(answer).not.toHaveBeenCalled();
+  expect(requests.slice(-cases.length)).toEqual(
+    cases.map((_, id) => ({
+      id,
+      result:
+        id === 0
+          ? { ...cancelled, _meta: { codex_approval_cancellation_reason: "non_interactive" } }
+          : cancelled,
+    })),
+  );
+  await events.return(undefined);
+});
+
+it("cancels MCP lookups when a stream closes during authentication", async () => {
+  const { cli, config, thread } = fakeServer();
+  const home = process.env.CODEX_HOME!;
+  cli.options.apiKey = "fixture";
+  cli.options.env = { CODEX_HOME: home, CODEX_API_KEY: "fixture" };
+  config.plugins = { "demo@test": { enabled: true } };
+  const dir = path.join(home, "plugins/cache/test/demo/local");
+  await mkdir(dir, { recursive: true });
+  const calendar = { command: "fixture", env_vars: ["CODEX_API_KEY"] };
+  await writeFile(path.join(dir, ".mcp.json"), JSON.stringify({ calendar }));
+
+  let checking!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    checking = resolve;
+  });
+  const stopped: string[] = [];
+  jest
+    .spyOn(cli, "mcpServerLookup")
+    .mockImplementation((_launch, _key, _directory, signal) => async (name) => {
+      checking();
+      await once(signal!, "abort");
+      stopped.push(name);
+    });
+  const caller = new AbortController();
+  const { events } = await thread.runStreamed("Start", {
+    signal: caller.signal,
+    onMcpElicitation: () => ({ action: "decline" }),
+  });
+  const pending = events.next();
+  await ready;
+  await events.return(undefined);
+  expect((await pending).done).toBe(true);
+  expect(stopped).toEqual(["calendar"]);
+  expect(caller.signal.aborted).toBe(false);
+});
+
+it.each(["return", "failure"])(
+  "closes the linked worktree lookup before the MCP stream settles on %s",
+  async (reason) => {
+    const home = process.env.CODEX_HOME!;
+    const project = path.join(home, "linked");
+    await mkdir(project);
+    await writeFile(path.join(project, ".git"), "gitdir: ../.git/worktrees/linked");
+    await mkdir(path.join(home, ".codex"));
+    await writeFile(path.join(home, ".codex/config.toml"), "");
+
+    const { cli, start, child, requests } = fakeServer();
+    const lookup = fakeServer();
+    start
+      .mockImplementationOnce(start.getMockImplementation()!)
+      .mockImplementationOnce(lookup.start.getMockImplementation()!);
+    // Stall initialization until the turn server fails or the caller closes the stream.
+    lookup.child.stdout.pause();
+    let closed = false;
+    lookup.child.once("close", () => (closed = true));
+    const thread = new Thread(cli, { workingDirectory: project, sandboxMode: "workspace-write" });
+    const original = process.cwd();
+    try {
+      process.chdir(home);
+      const { events } = await thread.runStreamed("Private", {
+        onMcpElicitation: () => ({ action: "cancel" }),
+      });
+      const pending = events.next();
+      await once(lookup.child.stdin, "data");
+      if (reason === "failure") {
+        child.stdout.end();
+        await expect(pending).rejects.toThrow("closed stdout");
+      } else {
+        await events.return(undefined);
+        expect((await pending).done).toBe(true);
+      }
+      expect(closed).toBe(true);
+      expect(requests.some(({ method }) => method === "turn/start")).toBe(false);
+    } finally {
+      process.chdir(original);
+      lookup.child.stdout.resume();
+      await thread.close();
+    }
+  },
+);
+
+it("preserves the original command when an MCP stream closes during tool registration", async () => {
+  const server = fakeServer("thread");
+  const { thread, cli, child, receive, requests, resume } = server;
+  resume.dynamicToolRegistrations = [];
+  await leaveCommandRunning(server);
+  resume.deferred = true;
+  const other = new Thread(cli, { skipGitRepoCheck: true }, thread.id);
+  const { events } = await other.runStreamed("Cancel this prompt", {
+    tools: [new Lookup("cancelled")],
+    onMcpElicitation: () => ({ action: "decline" }),
+  });
+  const pending = events.next();
+  await once(child.stdin, "data");
+  expect(requests.at(-1)?.method).toBe("thread/resume");
+  const closing = events.return(undefined);
+  receive({
+    id: "thread/resume",
+    result: { thread: { id: thread.id }, dynamicToolRegistrations: [{ name: "lookup" }] },
+  });
+  await closing;
+  expect((await pending).done).toBe(true);
+  await other.close();
+  expect(child.stdin.writableEnded).toBe(false);
+  expect(requests.filter((r) => r.method === "turn/start")).toHaveLength(1);
+
+  delete resume.deferred;
+  const poll = thread.run("Read the final output", { tools: [new Lookup("current")] });
+  await new Promise(setImmediate);
+  receive(completed);
+  await poll;
+  expect(server.start).toHaveBeenCalledTimes(1);
+  expect(requests.filter((r) => r.method === "thread/resume")).toHaveLength(2);
+  await thread.close();
+});
+
+it("closes a pending notification and MCP prompt before reusing their connection", async () => {
+  const { thread, receive, requests, start } = fakeServer();
+  let release!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const notify = jest.fn(() => ready);
+  let prompt: AbortSignal | undefined;
+  const { events } = await thread.runStreamed("Start", {
+    onNotification: notify,
+    async onMcpElicitation(_, signal) {
+      prompt = signal;
+      await ready;
+      return { action: "accept", content: { zone: "UTC" } };
+    },
+  });
+  await events.next();
+  receive(started);
+  const item = {
+    type: "mcpToolCall",
+    id: "preview",
+    server: "calendar",
+    tool: "preview",
+    status: "inProgress",
+  };
+  receive({ method: "item/started", params: { threadId: "thread", turnId: turn.id, item } });
+  receive({ id: "prompt", ...formRequest });
+  const pending = events.next();
+  await new Promise(setImmediate);
+  expect(notify).toHaveBeenCalledTimes(1);
+  expect(prompt?.aborted).toBe(false);
+
+  const closing = events.return(undefined);
+  expect(prompt?.aborted).toBe(true);
+  expect(requests.at(-1)?.method).toBe("turn/interrupt");
+  receive({ id: "turn/interrupt", result: {} });
+  await closing;
+  expect((await pending).done).toBe(true);
+
+  const next = thread.run("Retry");
+  await new Promise(setImmediate);
+  expect(start).toHaveBeenCalledTimes(1);
+  receive({ id: "prompt", ...formRequest });
+  release();
+  await new Promise(setImmediate);
+  expect(requests.filter(({ id }) => id === "prompt")).toEqual([
+    { id: "prompt", result: cancelled },
+  ]);
+  receive(completed);
+  await next;
+  await thread.close();
+});
+
+it.each(["return", "abort"])("cancels outstanding MCP prompts on %s", async (reason) => {
+  const controller = new AbortController();
+  const { thread, receive, requests } = fakeServer();
+  const signals: AbortSignal[] = [];
+  let release!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const { events } = await thread.runStreamed("Hello", {
+    signal: controller.signal,
+    async onMcpElicitation(_, signal) {
+      signals.push(signal);
+      await ready;
+      return { action: "accept", content: { zone: "UTC" } };
+    },
+  });
+  await events.next();
+  const start = requests.length;
+  for (const id of [1, 1, "1"]) receive({ id, ...formRequest });
+  await new Promise(setImmediate);
+  receive({ method: "serverRequest/resolved", params: { threadId: "other", requestId: "1" } });
+  receive({ method: "serverRequest/resolved", params: { threadId: "thread", requestId: 1 } });
+  expect(signals.map((s) => s.aborted)).toEqual([true, false]);
+  const pending = events.next();
+  if (reason === "return") {
+    await events.return(undefined);
+    expect((await pending).done).toBe(true);
+  } else {
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  }
+  expect(signals[1]!.aborted).toBe(true);
+  release();
+  await new Promise(setImmediate);
+  expect(requests.slice(start)).toEqual([expect.objectContaining({ method: "turn/interrupt" })]);
 });

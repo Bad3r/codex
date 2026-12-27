@@ -36,7 +36,9 @@ function threadError({ message, additionalDetails, codexErrorInfo }: TurnError):
 }
 
 function toolName(namespace: string | null | undefined, name: string): string {
-  return namespace && namespace !== "functions" ? namespace + name : name;
+  if (!namespace || namespace === "functions") return name;
+  // App Server reserves the legacy mcp__ prefix and disallows dots in dynamic tool identifiers.
+  return namespace.startsWith("mcp__") ? namespace + name : `${namespace}.${name}`;
 }
 
 function inProgressEvent(type: "item.started" | "item.updated", item: ThreadItem): ThreadEvent {
@@ -425,7 +427,11 @@ function mapItem(raw: ServerItem, makeId: () => string): ExecItem | undefined {
     }
     case "webSearch": {
       const { action } = raw;
-      const fields = {
+      return {
+        id: makeId(),
+        type: "web_search",
+        call_id: raw.id,
+        query: raw.query,
         action: action
           ? {
               type:
@@ -441,7 +447,6 @@ function mapItem(raw: ServerItem, makeId: () => string): ExecItem | undefined {
           : { type: "other" },
         ...(raw.results && { results: raw.results }),
       };
-      return { id: makeId(), type: "web_search", call_id: raw.id, query: raw.query, ...fields };
     }
     case "dynamicToolCall":
       return { id: makeId(), type: "tool_call", tool: toolName(raw.namespace, raw.tool) };
@@ -460,7 +465,13 @@ function mapItem(raw: ServerItem, makeId: () => string): ExecItem | undefined {
     case "hookPrompt":
       return { id: makeId(), type: "hook_prompt" };
     case "subAgentActivity":
-      if (raw.kind !== "started")
-        return { id: makeId(), type: "sub_agent_activity", kind: raw.kind };
+      if (raw.kind !== "started") {
+        return {
+          id: makeId(),
+          type: "sub_agent_activity",
+          kind: raw.kind,
+          ...(raw.agentThreadId && { agent_thread_id: raw.agentThreadId }),
+        };
+      }
   }
 }

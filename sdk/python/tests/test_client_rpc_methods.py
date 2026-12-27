@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import io
 import json
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from typing import get_type_hints
 
@@ -8,7 +13,7 @@ import pytest
 from pydantic import ValidationError
 
 from openai_codex._runtime_requirements import CheckoutCapabilities
-from openai_codex.client import CodexClient, _params_dict
+from openai_codex.client import CodexClient, CodexConfig, _params_dict
 from openai_codex.errors import CodexError, InvalidParamsError
 from openai_codex.generated.notification_registry import notification_turn_id
 from openai_codex.generated.v2_all import (
@@ -32,8 +37,11 @@ from openai_codex.generated.v2_all import (
     ThreadForkParams,
     ThreadListParams,
     ThreadQueueChangedNotification,
+    ThreadRealtimeItemCompletedNotification,
+    ThreadRealtimeItemStartedNotification,
     ThreadResumeResponse,
     ThreadStartParams,
+    ThreadStartResponse,
     ThreadTokenUsageUpdatedNotification,
     TurnCompletedNotification,
     TurnStartParams,
@@ -42,7 +50,7 @@ from openai_codex.generated.v2_all import (
 from openai_codex.models import InitializeResponse, JsonObject, Notification, UnknownNotification
 from openai_codex.types import ThreadSource
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).absolute().parents[1]
 
 
 def test_model_provider_responses_preserve_wire_fields_for_each_auth_mode() -> None:
@@ -166,12 +174,12 @@ def _initialized_client(
     client = CodexClient()
     requests: list[tuple[str, JsonObject | None]] = []
 
-    def request_raw(method: str, params: JsonObject | None) -> JsonObject:
+    def request_raw(method: str, params: JsonObject | None, *, router) -> JsonObject:
         requests.append((method, params))
         return metadata if method == "initialize" else {}
 
     monkeypatch.setattr(client, "_request_raw", request_raw)
-    monkeypatch.setattr(client, "notify", lambda *_args: None)
+    monkeypatch.setattr(client, "_write_message", lambda *_args: None)
     client.initialize()
     requests.clear()
     return client, requests
@@ -355,7 +363,7 @@ def test_model_list_preserves_daybreak_availability_from_older_and_newer_hosts(
         "nextCursor": None,
     }
     client = CodexClient()
-    monkeypatch.setattr(client, "_request_raw", lambda _method, _params: wire)
+    monkeypatch.setattr(client, "_request_raw", lambda _method, _params, *, router: wire)
 
     response = client.model_list()
 
@@ -365,9 +373,9 @@ def test_model_list_preserves_daybreak_availability_from_older_and_newer_hosts(
     assert programs.daybreak_availability == (availability or "default")
 
 
-def test_plan_type_accepts_business_prolite_from_newer_runtime() -> None:
+@pytest.mark.parametrize("plan_type", ["self_serve_business_prolite", "future_plan"])
+def test_plan_type_accepts_values_from_newer_runtime(plan_type: str) -> None:
     """New runtime plan values should remain typed when using a codex_bin override."""
-    plan_type = "self_serve_business_prolite"
     response = GetAccountResponse.model_validate(
         {
             "account": {
@@ -454,34 +462,36 @@ def test_thread_source_preserves_enum_constants_and_accepts_future_values() -> N
 
 
 def test_thread_resume_response_accepts_auto_review_reviewer() -> None:
-    """Generated response models should keep accepting the auto review enum value."""
-    response = ThreadResumeResponse.model_validate(
-        {
-            "approvalPolicy": "on-request",
-            "approvalsReviewer": "auto_review",
+    """Start and resume both return the current reviewer and service tier."""
+    wire = {
+        "approvalPolicy": "on-request",
+        "approvalsReviewer": "auto_review",
+        "cwd": "/tmp",
+        "model": "gpt-5",
+        "modelProvider": "openai",
+        "sandbox": {"type": "dangerFullAccess"},
+        "serviceTier": "priority",
+        "thread": {
+            "cliVersion": "1.0.0",
+            "createdAt": 1,
             "cwd": "/tmp",
-            "model": "gpt-5",
+            "ephemeral": False,
+            "id": "thread-1",
             "modelProvider": "openai",
-            "sandbox": {"type": "dangerFullAccess"},
-            "thread": {
-                "cliVersion": "1.0.0",
-                "createdAt": 1,
-                "cwd": "/tmp",
-                "ephemeral": False,
-                "id": "thread-1",
-                "modelProvider": "openai",
-                "preview": "",
-                # The pinned runtime schema requires the session id on threads.
-                "sessionId": "session-1",
-                "source": "cli",
-                "status": {"type": "idle"},
-                "turns": [],
-                "updatedAt": 1,
-            },
-        }
-    )
+            "preview": "",
+            # The pinned runtime schema requires the session id on threads.
+            "sessionId": "session-1",
+            "source": "cli",
+            "status": {"type": "idle"},
+            "turns": [],
+            "updatedAt": 1,
+        },
+    }
 
-    assert response.approvals_reviewer is ApprovalsReviewer.auto_review
+    for model in (ThreadStartResponse, ThreadResumeResponse):
+        response = model.model_validate(wire)
+        assert response.approvals_reviewer is ApprovalsReviewer.auto_review
+        assert response.service_tier == "priority"
 
 
 def test_notifications_are_typed_with_canonical_v2_methods() -> None:
@@ -513,6 +523,30 @@ def test_notifications_are_typed_with_canonical_v2_methods() -> None:
     assert event.method == "thread/tokenUsage/updated"
     assert isinstance(event.payload, ThreadTokenUsageUpdatedNotification)
     assert event.payload.turn_id == "turn-1"
+
+
+@pytest.mark.parametrize(
+    ("method", "payload_type"),
+    [
+        ("thread/realtime/item/started", ThreadRealtimeItemStartedNotification),
+        ("thread/realtime/item/completed", ThreadRealtimeItemCompletedNotification),
+    ],
+)
+def test_realtime_promotion_notifications_keep_typed_payloads(method, payload_type) -> None:
+    params = {
+        "threadId": "thread-1",
+        "item": {
+            "type": "bemItemPromoted",
+            "id": "promotion-1",
+            "realtimeSessionId": "session-1",
+            "turnId": "turn-1",
+            "itemId": "item-1",
+            "presentation": {"type": "wholeItem"},
+        },
+    }
+    event = CodexClient()._coerce_notification(method, params)
+    assert isinstance(event.payload, payload_type)
+    assert event.payload.model_dump(mode="json", by_alias=True, exclude_unset=True) == params
 
 
 def test_unknown_notifications_fall_back_to_unknown_payloads() -> None:
@@ -671,6 +705,36 @@ def test_goal_notification_router_routes_by_thread_id() -> None:
     )
 
 
+def test_client_reads_utf8_responses_after_invalid_stderr(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Simulate a Korean Windows default while keeping the real subprocess pipes.
+    monkeypatch.setattr(subprocess, "Popen", partial(subprocess.Popen, encoding="cp949"))
+    server = r"""
+import json
+import sys
+request = json.loads(sys.stdin.buffer.readline())
+# If the SDK stops draining stderr, the pipe fills before we can reply.
+sys.stderr.buffer.write(b"\xff\n" + b"diagnostic\n" * 100_000)
+reply = {"id": request["id"], "result": {"userAgent": request["params"]["clientInfo"]["name"]}}
+sys.stdout.buffer.write(json.dumps(reply, ensure_ascii=False).encode("utf-8") + b"\n")
+sys.stdin.buffer.readline()  # Wait for the initialized notification.
+"""
+    config = CodexConfig(
+        client_name="테스트", launch_args_override=(sys.executable, "-u", "-c", server)
+    )
+    with ThreadPoolExecutor(max_workers=1) as executor, CodexClient(config) as client:
+        assert executor.submit(client.initialize).result(timeout=10).userAgent == "테스트"
+
+
+def test_client_rejects_invalid_utf8_on_stdout() -> None:
+    server = r"""
+import sys
+sys.stdout.buffer.write(b'{"method":"warning","params":{"message":"\xff"}}\n')
+"""
+    config = CodexConfig(launch_args_override=(sys.executable, "-c", server))
+    with CodexClient(config) as client, pytest.raises(UnicodeDecodeError):
+        client.next_notification()
+
+
 @pytest.mark.parametrize("code", [None, [], "invalid"])
 def test_malformed_rpc_error_reaches_the_waiting_request(code) -> None:
     router = CodexClient()._router
@@ -738,14 +802,8 @@ def test_client_reader_routes_interleaved_turn_notifications_by_turn_id() -> Non
         },
     ]
 
-    def fake_read_message() -> dict[str, object]:
-        """Feed the reader loop a realistic interleaved stdout sequence."""
-        if messages:
-            return messages.pop(0)
-        raise EOFError
-
-    client._read_message = fake_read_message  # type: ignore[method-assign]
-    client._reader_loop()
+    stdout = io.StringIO("".join(json.dumps(message) + "\n" for message in messages))
+    client._reader_loop(stdout, client._router)
 
     first_turn_events = [
         client.next_turn_notification("turn-1"),

@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFile, realpath, stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { isDeepStrictEqual, promisify, types } from "node:util";
@@ -10,12 +11,15 @@ import type { ServerNotification } from "../../../codex-rs/app-server-protocol/s
 import type { ServerRequest } from "../../../codex-rs/app-server-protocol/schema/typescript/ServerRequest";
 import type { ConfigReadResponse } from "../../../codex-rs/app-server-protocol/schema/typescript/v2/ConfigReadResponse";
 import type { ThreadReadResponse } from "../../../codex-rs/app-server-protocol/schema/typescript/v2/ThreadReadResponse";
+import type { ThreadStartResponse } from "../../../codex-rs/app-server-protocol/schema/typescript/v2/ThreadStartResponse";
 import {
   appServerApiKey,
   authenticateAppServer,
   checkCredentialStore,
   configuredProvider,
+  isObject,
   providerKeyConfig,
+  providerOverrides,
   requireEphemeralStore,
   needsEnvironmentLogin,
   providerNeedsEnvironmentKey,
@@ -37,6 +41,7 @@ import { type ThreadEvent, TurnFailedError } from "./events";
 import type { TurnTools } from "./functionTools";
 import type { Input } from "./thread";
 import type { StartThreadOptions, ThreadOptions } from "./threadOptions";
+import { ToolConfirmation } from "./toolConfirmation";
 import {
   cloneTurnNotification,
   isTurnNotification,
@@ -77,10 +82,16 @@ async function sameProjectConfig(logical: ConfigReadResponse, physical: ConfigRe
     if ((await realpath(folder)) !== (await realpath(target.folder))) return false;
     if (isDeepStrictEqual(config, target.config)) continue;
 
-    // App Server resolves paths relative to .codex, including paths outside the cwd.
-    // Only substitute the verified project prefix. Its parent may differ through a link.
-    const root = path.dirname(folder);
-    const resolved = await realpath(root);
+    // A link above the project can also name shared files beside it. Extend
+    // the prefix only while both paths still point to the same parent.
+    let root = path.dirname(folder);
+    let resolved = await realpath(root);
+    while (root !== resolved && path.basename(root) === path.basename(resolved)) {
+      const parent = path.dirname(root);
+      if (parent === root || (await realpath(parent)) !== path.dirname(resolved)) break;
+      root = parent;
+      resolved = path.dirname(resolved);
+    }
     const normalize = (value: unknown, field = ""): unknown => {
       if (Array.isArray(value)) return value.map((item) => normalize(item, field));
       if (value && typeof value === "object") {
@@ -155,9 +166,17 @@ export async function* runAppServerTurn(
   turn: TurnOptions,
   tools: TurnTools,
   isolation?: StartThreadOptions["isolatedDynamicTools"],
+  streamClosed?: AbortSignal,
 ): AsyncGenerator<ThreadEvent> {
-  const { signal } = turn;
+  const { signal, toolConfirmation } = turn;
   if (signal?.aborted) throw abortError(signal);
+  if (toolConfirmation !== undefined && requestedThread !== null)
+    throw new Error("Tool confirmation requires a new ephemeral thread");
+  if (toolConfirmation !== undefined && isolation)
+    throw new Error("toolConfirmation cannot be combined with isolatedDynamicTools");
+  // Hook names do not distinguish host functions from built-ins such as Bash.
+  if (toolConfirmation !== undefined && tools.definitions.length)
+    throw new Error("Tool confirmation cannot be combined with host functions");
   if (isolation && !tools.definitions.length) {
     throw new Error("isolatedDynamicTools requires at least one app tool");
   }
@@ -167,6 +186,7 @@ export async function* runAppServerTurn(
   const explicitKey = cli.options.apiKey;
   const apiKey = appServerApiKey({ apiKey: explicitKey, env: launch.env });
   if (signal?.aborted) throw abortError(signal);
+  if (streamClosed?.aborted) return;
   // Compare the actual launch inputs without retaining a second copy of the credentials.
   const settings = createHash("sha256")
     .update(
@@ -189,6 +209,7 @@ export async function* runAppServerTurn(
     tools,
     options,
     launch,
+    streamClosed,
   };
   const idle = session.find(
     requestedThread && (canonicalThreadId(requestedThread) ?? requestedThread),
@@ -203,13 +224,22 @@ export async function* runAppServerTurn(
     if (signal?.aborted) throw abortError(signal);
   }
 
+  // An auth restart must verify the replacement process from its first message.
+  function connect(key?: string, source?: "environment") {
+    const confirmation =
+      toolConfirmation === undefined
+        ? undefined
+        : new ToolConfirmation(toolConfirmation, options.cwd);
+    const child = cli.startAppServer(launch, key, source, confirmation?.checkEnvironment);
+    return new AppServerConnection(child, settings, confirmation);
+  }
+
   const initialKey = explicitKey ? apiKey : undefined;
-  const server = new AppServerConnection(cli.startAppServer(launch, initialKey), settings);
-  const next = yield* runConnection(context, server, {
+  const next = yield* runConnection(context, connect(initialKey), {
     apiKey: initialKey,
     checkEnvironment: apiKey ? launch.env : undefined,
   });
-  if (!next) return;
+  if (!next || streamClosed?.aborted) return;
   if (signal?.aborted) throw abortError(signal);
   if (next instanceof AppServerConnection) {
     // While the lookup server closed another handle could have taken this writer.
@@ -217,8 +247,7 @@ export async function* runAppServerTurn(
     yield* runConnection(context, next, {});
     return;
   }
-  const child = cli.startAppServer(launch, apiKey, "environment");
-  yield* runConnection(context, new AppServerConnection(child, settings), {
+  yield* runConnection(context, connect(apiKey, "environment"), {
     apiKey,
     restart: next,
   });
@@ -226,9 +255,14 @@ export async function* runAppServerTurn(
 
 type CatalogMode = { slug: string; tool_mode?: string };
 
-function catalogModes(json: string, freshSince?: number): CatalogMode[] {
-  const { models, fetched_at }: { models: CatalogMode[]; fetched_at?: string } = JSON.parse(json);
-  if (freshSince !== undefined && !(Date.parse(fetched_at ?? "") >= freshSince)) return [];
+type Catalog = {
+  models: CatalogMode[];
+  fetched_at?: string;
+  client_version?: string;
+  identity?: string;
+};
+
+function catalogModes({ models }: Catalog): CatalogMode[] {
   return models
     .map(({ slug, tool_mode }) => ({ slug, tool_mode }))
     .sort((a, b) => b.slug.length - a.slug.length);
@@ -243,11 +277,27 @@ function codeMode(models: CatalogMode[] | undefined, model: string) {
   if (mode === "code_mode" || mode === "code_mode_only") return true;
 }
 
-async function fileCatalog(file: string, signal?: AbortSignal, freshSince?: number) {
+async function fileCatalog(
+  file: string,
+  signal?: AbortSignal,
+  startedAt?: number,
+  remote?: { version?: string },
+) {
   try {
-    if (path.isAbsolute(file) && (await stat(file)).isFile()) {
-      return catalogModes(await readFile(file, { encoding: "utf8", signal }), freshSince);
+    if (!path.isAbsolute(file) || !(await stat(file)).isFile()) return;
+    const catalog: Catalog = JSON.parse(await readFile(file, { encoding: "utf8", signal }));
+    if (startedAt !== undefined) {
+      const fetched = Date.parse(catalog.fetched_at ?? "");
+      if (!(fetched >= startedAt - 300_000)) return;
+      // The CLI can reuse a fresh, scoped cache without rewriting it. A read-only
+      // file can still describe another provider after a successful refresh.
+      if (remote && fetched < startedAt) {
+        if (!catalog.identity || !remote.version || catalog.client_version !== remote.version)
+          return;
+        await access(file, constants.W_OK);
+      }
     }
+    return catalogModes(catalog);
   } catch {
     // App Server owns catalog errors and may already have loaded a replaced file.
   }
@@ -277,7 +327,7 @@ async function bundledCatalog(
       maxBuffer: 8 * 1024 * 1024,
     });
     task.child.stdin?.end();
-    const modes = catalogModes((await task).stdout);
+    const modes = catalogModes(JSON.parse((await task).stdout));
     bundled.set(cli, { settings, modes });
     return modes;
   } catch {
@@ -287,6 +337,7 @@ async function bundledCatalog(
 
 type TurnContext = {
   session: AppServerSession;
+  streamClosed?: AbortSignal;
   generation: number;
   cli: CodexCli;
   launch: ReturnType<CodexCli["prepareAppServer"]>;
@@ -300,7 +351,18 @@ type TurnContext = {
 type Restart = { resumeId: string | null; directory: string; deferLogin: boolean };
 
 async function* runConnection(
-  { cli, session, generation, requestedThread, thread, turn, tools, options, launch }: TurnContext,
+  {
+    cli,
+    session,
+    generation,
+    requestedThread,
+    thread,
+    turn,
+    tools,
+    options,
+    launch,
+    streamClosed,
+  }: TurnContext,
   connection: AppServerConnection,
   {
     apiKey,
@@ -311,7 +373,7 @@ async function* runConnection(
   const { signal } = turn;
   const { cwd, startParams, resumeParams, turnParams, onNotification } = options;
   let retry: Restart | AppServerConnection | undefined;
-  const { child, lines, closed } = connection;
+  const { child, lines, closed, confirmation } = connection;
   const reusing = !!connection.thread;
   let initialized = reusing;
   let started = false;
@@ -350,10 +412,9 @@ async function* runConnection(
   let resumedCodeMode = false;
   let resumedTools = false;
   let catalogHome: string | undefined;
+  let remoteCatalog: { version?: string } | undefined;
   let catalogFile: string | undefined;
-  // The CLI rejects disk entries older than five minutes, even offline. A
-  // snapshot loaded at startup can remain active while a slow resume completes.
-  const freshSince = Date.now() - 300_000;
+  const startedAt = Date.now();
   // An idle writer stays with its previous handle until the new prompt passes validation.
   let released = reusing;
   let restoreIdle: (() => boolean) | undefined;
@@ -411,7 +472,7 @@ async function* runConnection(
 
   function release() {
     if (released) return true;
-    if (!retain || !connection.open) return false;
+    if (confirmation || !retain || !connection.open) return false;
     if (
       startParams.isolatedDynamicTools ||
       generation !== session.generation ||
@@ -429,6 +490,8 @@ async function* runConnection(
     if (finished) return;
     clearTimeout(registrationTimeout);
     signal?.removeEventListener("abort", cancel);
+    streamClosed?.removeEventListener("abort", cancel);
+    confirmation?.stop();
     if (interrupt && started && !goals?.waiting && child.stdin.writable) {
       // An interrupt can be sent after this consumer has stopped reading.
       const interruptTurn = (id: string) => {
@@ -440,7 +503,10 @@ async function* runConnection(
         if (line) child.stdin.write(line);
       };
       // A slow reader can leave a stateful tool call queued behind other events.
-      if (retain || commands.size || lines.isPaused() || beforeTurnReply.length) {
+      if (
+        !confirmation &&
+        (retain || commands.size || lines.isPaused() || beforeTurnReply.length)
+      ) {
         interruption = connection
           .waitForInterrupt(
             turnId,
@@ -468,7 +534,7 @@ async function* runConnection(
       terminalError = error;
       events.push(null);
     }
-    if (!interruption && (!retain || (started && (error || interrupt))))
+    if (!interruption && (confirmation || !retain || (started && (error || interrupt))))
       session.shutdown(connection);
   }
 
@@ -513,7 +579,7 @@ async function* runConnection(
   }
 
   async function start() {
-    const { codexHome } = (await request("initialize", {
+    const { codexHome, userAgent } = (await request("initialize", {
       clientInfo: {
         name: "codex_sdk_ts",
         version: typeof __CODEX_SDK_VERSION__ === "string" ? __CODEX_SDK_VERSION__ : "0.0.0",
@@ -523,6 +589,7 @@ async function* runConnection(
     initialized = true;
     connection.stderr = "";
     send({ method: "initialized" });
+    if (confirmation) await confirmation.isolate(request);
     const resumeId = restart
       ? restart.resumeId
       : await resolveThreadId(requestedThread, cwd, request);
@@ -545,7 +612,7 @@ async function* runConnection(
     const logicalCwd = resumeParams.cwd;
     const linkedDirectory = logicalCwd != null && logicalCwd !== cwd;
     const checkTrust = !resumeId && !!startParams.cwd && thread.sandboxMode !== "read-only";
-    const includeLayers = resumeId !== null || linkedDirectory || checkTrust;
+    const includeLayers = !!confirmation || resumeId !== null || linkedDirectory || checkTrust;
     let overrides: typeof resumeParams = {};
     const followUpModel = session.hasStarted && !options.modelReasoningEffort && resumeParams.model;
     let savedModel: string | null | undefined;
@@ -590,7 +657,12 @@ async function* runConnection(
             );
           }
           if (typeof catalog === "string") catalogFile = catalog;
-          else if (!resumedCodeMode && !tools.definitions.length) catalogHome = codexHome;
+          else if (!resumedCodeMode && !tools.definitions.length) {
+            catalogHome = codexHome;
+            if (providerOverrides(settings.config, savedProvider)?.model_catalog_url) {
+              remoteCatalog = { version: userAgent?.match(/^[^/]+\/(\d+\.\d+\.\d+)/)?.[1] };
+            }
+          }
           // Repeating the provider, model or effort can reset other saved settings.
           if (overrides.modelProvider === savedProvider) delete overrides.modelProvider;
           if (overrides.model === savedModel) delete overrides.model;
@@ -600,6 +672,24 @@ async function* runConnection(
         } else if (resolved.writableRoots) {
           // Correct a symlink-relative root before the server grants the physical sibling.
           startParams.config = { "sandbox_workspace_write.writable_roots": resolved.writableRoots };
+        }
+      }
+      // Saving the link on turn/start would restart local stdio servers under that link.
+      // Pin their default cwd to the verified checkout, keeping CLI flags and literal server names.
+      const servers = physical.config.mcp_servers;
+      // Confirmation stays in the physical cwd and never saves the link. Its registration
+      // must not compete with a whole-table override for mcp_servers.
+      if (!resumeId && linkedDirectory && !confirmation && isObject(servers)) {
+        const flags = physical.layers?.find(({ name }) => name.type === "sessionFlags")?.config;
+        const entries = isObject(flags) && isObject(flags.mcp_servers) ? flags.mcp_servers : {};
+        const pinned = Object.entries(servers).flatMap(([name, server]) => {
+          if (!isObject(server) || !server.command || server.enabled === false) return [];
+          if (server.cwd != null || (server.environment_id ?? "local") !== "local") return [];
+          const entry = entries[name];
+          return [[name, { ...(isObject(entry) ? entry : {}), cwd }]];
+        });
+        if (pinned.length) {
+          (startParams.config ??= {}).mcp_servers = { ...entries, ...Object.fromEntries(pinned) };
         }
       }
       if (checkTrust) await options.preserveTrust(physical);
@@ -650,6 +740,13 @@ async function* runConnection(
         }
       }
       if (apiKey && !deferredKey) await authenticateAppServer(apiKey, request, settings);
+      if (confirmation) {
+        startParams.ephemeral = true;
+        startParams.config = {
+          ...startParams.config,
+          ...(await confirmation.prepare(request, physical)),
+        };
+      }
     }
     if (resumeId !== null) {
       connection.cells.resumedTurns = new Map();
@@ -749,20 +846,22 @@ async function* runConnection(
       // An explicit model mode takes precedence over both feature flags.
       resumedCodeMode = codeMode(await fileCatalog(catalogFile, signal), model) ?? resumedCodeMode;
     } else if (catalogHome) {
-      // Only add retention from a remote snapshot. A stale direct entry must
-      // never discard state belonging to a bundled Code Mode model.
       const remote = await fileCatalog(
         path.join(catalogHome, "models_cache.json"),
         signal,
-        freshSince,
+        startedAt,
+        remoteCatalog,
       );
       if (finished || signal?.aborted) return;
-      resumedCodeMode =
-        codeMode(remote, model) ||
-        codeMode(
-          await bundledCatalog(cli, connection.settings, launch, catalogHome, signal),
-          model,
-        ) === true;
+      // A resume omits raw cells. If the active catalog or the launcher's
+      // bundled diagnostic is unavailable, keep the writer until close().
+      const remoteMode = codeMode(remote, model);
+      if (remoteMode || (remoteCatalog && remoteMode === undefined)) {
+        resumedCodeMode = true;
+        return;
+      }
+      const bundled = await bundledCatalog(cli, connection.settings, launch, catalogHome, signal);
+      resumedCodeMode = !bundled || codeMode(bundled, model) === true;
     }
   }
 
@@ -903,6 +1002,26 @@ async function* runConnection(
         message.id === (threadId !== null ? "thread/resume" : "thread/start")
       ) {
         if (message.id === "thread/start") tools.registered = tools.definitions;
+        if (confirmation) {
+          const result = message.result as ThreadStartResponse;
+          if (!result.thread.id) throw new Error("Missing App Server thread ID");
+          if (result.thread.ephemeral !== true)
+            throw new Error("Tool confirmation requires an ephemeral thread");
+          // Automatic review could approve escalation without asking this client.
+          if (
+            result.sandbox.type !== "readOnly" ||
+            result.sandbox.networkAccess !== false ||
+            result.approvalsReviewer !== "user"
+          )
+            throw new Error(
+              "Tool confirmation requires a read-only sandbox and user review with sandbox network access disabled",
+            );
+          void confirmation
+            .verify(request, result.thread.id)
+            .then(() => startTurn(result))
+            .catch(fail);
+          return;
+        }
         const result = message.result as ThreadResponse;
         if (restoreIdle) {
           // This server already reported grants. A refresh must identify the same
@@ -952,6 +1071,8 @@ async function* runConnection(
       }
       return;
     }
+    if (message.method === "remoteControl/status/changed")
+      confirmation?.checkRemote(message.params);
     const { params } = message;
     if (params && "threadId" in params && params.threadId && params.threadId !== threadId) return;
     if (!started) {
@@ -1023,6 +1144,8 @@ async function* runConnection(
       }
     }
     if (!goals?.accept(message, turnId)) return;
+    if (message.method === "hook/started") confirmation?.started(message.params);
+    if (message.method === "hook/completed") confirmation?.completed(message.params.run.id);
     if (message.method === "turn/started") {
       turnId = message.params.turn.id;
       turnAnnounced = true;
@@ -1095,6 +1218,7 @@ async function* runConnection(
       }
     } else if (message.method === "rawResponseItem/completed") {
       // Code Mode keeps cell IDs and stored values in the server, even without a shell command.
+      confirmation?.recordCommand(message.params);
       const item = message.params.item;
       const waiting = cells.observe(item, activeTurn);
       if (item.type === "custom_tool_call" && item.name === "exec") retain = true;
@@ -1133,6 +1257,7 @@ async function* runConnection(
       retain = true;
     }
     if (message.method === "turn/completed") {
+      confirmation?.endTurn();
       if (commands.size) retain = true;
       if (message.params.turn.status === "completed") cells.complete(activeTurn);
     }
@@ -1141,6 +1266,7 @@ async function* runConnection(
   function attach() {
     released = false;
     signal?.addEventListener("abort", cancel, { once: true });
+    streamClosed?.addEventListener("abort", cancel, { once: true });
     connection.attach((message) => {
       if (!finished && (!signal?.aborted || restoreIdle)) handle(message);
     }, fail);
@@ -1159,7 +1285,8 @@ async function* runConnection(
       // Share the stream's backpressure and isolate callback mutations from SDK items.
       if ("method" in event) {
         const pending = onNotification?.call(turn, cloneTurnNotification(event));
-        if (pending) await waitForNotification(pending, signal);
+        if (pending) await waitForNotification(pending, signal, streamClosed);
+        if (streamClosed?.aborted) break;
       } else yield event;
     }
     if (terminalError) throw terminalError;
@@ -1183,17 +1310,25 @@ async function* runConnection(
 }
 
 // A handler can still be pending after the server has finished and removed its abort listener.
-async function waitForNotification(handler: Promise<void>, signal?: AbortSignal) {
-  if (!signal) return handler;
+async function waitForNotification(
+  handler: Promise<void>,
+  signal?: AbortSignal,
+  streamClosed?: AbortSignal,
+) {
+  if (!signal && !streamClosed) return handler;
   let onAbort: () => void;
-  const aborted = new Promise<never>((_, reject) => {
-    onAbort = () => reject(abortError(signal));
-    if (signal.aborted) onAbort();
-    else signal.addEventListener("abort", onAbort, { once: true });
+  const aborted = new Promise<void>((resolve, reject) => {
+    onAbort = () => (signal?.aborted ? reject(abortError(signal)) : resolve());
+    if (signal?.aborted || streamClosed?.aborted) onAbort();
+    else {
+      signal?.addEventListener("abort", onAbort, { once: true });
+      streamClosed?.addEventListener("abort", onAbort, { once: true });
+    }
   });
   try {
     await Promise.race([handler, aborted]);
   } finally {
-    signal.removeEventListener("abort", onAbort!);
+    signal?.removeEventListener("abort", onAbort!);
+    streamClosed?.removeEventListener("abort", onAbort!);
   }
 }

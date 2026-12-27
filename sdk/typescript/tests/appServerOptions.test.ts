@@ -8,6 +8,7 @@ import { appServerSpy, observeThreadSettings } from "./appServerSpy";
 import { appServerOptions } from "../src/appServerOptions";
 import { CodexCli } from "../src/cli";
 import { Codex } from "../src/codex";
+import type { Thread } from "../src/thread";
 import {
   assistantMessage,
   responseCompleted,
@@ -236,9 +237,48 @@ it("resolves parent components before following working directory symlinks", asy
   }
 });
 
+it("starts a linked project's stdio MCP server only once from the physical checkout", async () => {
+  const home = await realpath(process.env.CODEX_HOME!);
+  const link = path.join(home, "link");
+  const project = path.join(home, "work", "project");
+  const starts = path.join(home, "starts");
+  await mkdir(project, { recursive: true });
+  await symlink(project, link, "junction");
+  await symlink(path.dirname(process.execPath), path.join(home, "work", "shared"), "junction");
+  const command = path.join("..", "shared", path.basename(process.execPath));
+  const script = `
+    const load = require("node:module").createRequire(${JSON.stringify(path.resolve("package.json"))});
+    const { McpServer } = load("@modelcontextprotocol/sdk/server/mcp.js");
+    const { StdioServerTransport } = load("@modelcontextprotocol/sdk/server/stdio.js");
+    require("node:fs").appendFileSync(${JSON.stringify(starts)}, "started");
+    new McpServer({ name: "test", version: "1" }).connect(new StdioServerTransport());
+  `;
+  const proxy = await startResponsesTestProxy({
+    responseBodies: [
+      sse(responseStarted("first"), assistantMessage("ok"), responseCompleted("first")),
+    ],
+  });
+  const { client, cleanup } = createTestClient({
+    baseUrl: proxy.url,
+    config: {
+      mcp_servers: { test: { command, args: ["-e", script], required: true } },
+    },
+  });
+  const spy = appServerSpy();
+  try {
+    await client.startThread({ workingDirectory: link, skipGitRepoCheck: true }).run("check");
+    expect(spy.params("thread/start")[0]?.cwd).toBe(project);
+    expect(await readFile(starts, "utf8")).toBe("started");
+  } finally {
+    spy.restore();
+    cleanup();
+    await proxy.close();
+  }
+}, 15000);
+
 it("checks a linked project's config before starting even without SDK overrides", async () => {
   const home = await realpath(process.env.CODEX_HOME!);
-  const project = path.join(home, "project");
+  const project = path.join(home, "work", "project");
   const inside = path.join(project, "inside");
   const outside = path.join(home, "outside");
   await mkdir(path.join(project, ".git"), { recursive: true });
@@ -252,10 +292,10 @@ it("checks a linked project's config before starting even without SDK overrides"
   await mkdir(path.join(outside, "child"), { recursive: true });
   await symlink(inside, path.join(project, "local"), "junction");
   await symlink(path.join(outside, "child"), path.join(project, "external"), "junction");
-  const alias = path.join(outside, "alias");
+  const alias = path.join(outside, "project");
   await symlink(project, alias, "junction");
   const proxy = await startResponsesTestProxy({
-    responseBodies: ["local", "alias", "nested", "empty", "unexpected"].map((id) =>
+    responseBodies: ["local", "alias", "nested", "shared", "empty", "unexpected"].map((id) =>
       sse(responseStarted(id), assistantMessage("ok"), responseCompleted(id)),
     ),
   });
@@ -312,9 +352,17 @@ config_file = "helper.toml"
     );
     await expect(run(path.join(alias, "inside"))).resolves.toMatchObject({ finalResponse: "ok" });
     expect(proxy.requests.at(-1)?.body).toContain("Use the linked project instructions.");
+    const parent = path.join(home, "parent");
+    await symlink(path.dirname(project), parent, "junction");
+    await writeFile(path.join(home, "work", "prompt"), "Use the shared instructions.");
+    await writeFile(file, 'model_instructions_file = "../../prompt"\n');
+    await expect(run(path.join(parent, "project"))).resolves.toMatchObject({ finalResponse: "ok" });
+    expect(proxy.requests.at(-1)?.body).toContain("Use the shared instructions.");
+    await writeFile(path.join(outside, "prompt"), "Different instructions.");
+    await expect(run(alias)).rejects.toThrow(mismatch);
     await writeFile(file, 'sandbox_workspace_write.writable_roots = ["../../shared"]\n');
     await expect(run(alias)).rejects.toThrow(mismatch);
-    expect(proxy.requests).toHaveLength(3);
+    expect(proxy.requests).toHaveLength(4);
     await unlink(file);
     await expect(run(path.join(project, "local"))).resolves.toMatchObject({
       finalResponse: "ok",
@@ -329,7 +377,7 @@ config_file = "helper.toml"
       'prefix_rule(pattern=["echo"], decision="forbidden")\n',
     );
     await expect(run(path.join(project, "external"))).rejects.toThrow(mismatch);
-    expect(proxy.requests).toHaveLength(4);
+    expect(proxy.requests).toHaveLength(5);
     expect(await readFile(path.join(home, "config.toml"), "utf8")).toBe(config);
   } finally {
     await proxy.close();
@@ -389,6 +437,7 @@ it("keeps project trust unchanged and honors explicit overrides on resume", asyn
     config: { model_reasoning_effort: "medium" },
     configOverrides: ['model_reasoning_effort="high"', "sandbox_workspace_write.writable_roots=[]"],
   });
+  const threads: Thread[] = [];
   try {
     const link = path.join(home, "linked-project");
     await symlink(workingDirectory, link, "junction");
@@ -396,10 +445,14 @@ it("keeps project trust unchanged and honors explicit overrides on resume", asyn
       workingDirectory: link,
       sandboxMode: "workspace-write",
     });
+    threads.push(thread);
     await thread.run("first");
-    await second.client
-      .resumeThread(thread.id!, { workingDirectory, sandboxMode: "workspace-write" })
-      .run("second");
+    const resumed = second.client.resumeThread(thread.id!, {
+      workingDirectory,
+      sandboxMode: "workspace-write",
+    });
+    threads.push(resumed);
+    await resumed.run("second");
     expect(params("turn/start")[1]?.runtimeWorkspaceRoots).toEqual([
       await realpath(workingDirectory),
     ]);
@@ -409,6 +462,7 @@ it("keeps project trust unchanged and honors explicit overrides on resume", asyn
     ]);
     expect(await readFile(configFile, "utf8")).toBe(original);
   } finally {
+    await Promise.all(threads.map((thread) => thread.close()));
     restore();
     first.cleanup();
     second.cleanup();
@@ -437,15 +491,20 @@ it.each([
       configOverrides: source === "configOverrides" ? ['default_permissions=":read-only"'] : [],
     });
     const { replies, restore } = observeThreadSettings();
+    const threads: Thread[] = [];
     try {
       const thread = client.startThread({ sandboxMode });
+      threads.push(thread);
       await thread.run("first");
-      await client.resumeThread(thread.id!, { sandboxMode }).run("second");
+      const resumed = client.resumeThread(thread.id!, { sandboxMode });
+      threads.push(resumed);
+      await resumed.run("second");
       const sandbox = sandboxMode
         ? { type: "workspaceWrite" }
         : { type: "readOnly", networkAccess: false };
       expect(replies).toMatchObject([{ sandbox }, { sandbox }]);
     } finally {
+      await Promise.all(threads.map((thread) => thread.close()));
       restore();
       cleanup();
       await proxy.close();

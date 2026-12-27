@@ -1,14 +1,19 @@
 import { runAppServerTurn } from "./appServer";
+import { AppServerSession } from "./appServerConnection";
+import { missingUsage } from "./appServerEvents";
 import { ThreadEvent, Usage } from "./events";
 import type { CodexCli } from "./cli";
 import { TurnTools } from "./functionTools";
-import { ThreadItem } from "./items";
-import { ThreadOptions } from "./threadOptions";
+import { AgentMessageItem, ThreadItem } from "./items";
+import { StartThreadOptions, ThreadOptions } from "./threadOptions";
 import { TurnOptions } from "./turnOptions";
+
+const emptyCatalog: TurnTools["definitions"] = [];
 
 /** Completed turn. */
 export type Turn = {
   items: ThreadItem[];
+  /** The last final answer, falling back to the last message without a phase or an empty string. */
   finalResponse: string;
   usage: Usage | null;
 };
@@ -37,23 +42,54 @@ export type UserInput =
 
 export type Input = string | UserInput[];
 
+// Keep pending user text out of JSON while allowing proxied Thread instances.
+const queuedContext = Symbol("queuedContext");
+
 /** Represent a thread of conversation with the agent. One thread can have multiple consecutive turns. */
 export class Thread {
   private readonly _cli: CodexCli;
-  private _id: string | null;
-  private _registeredTools?: TurnTools["registered"];
-  private _threadOptions: ThreadOptions;
+  private readonly _session: AppServerSession;
+  private readonly _threadOptions: ThreadOptions;
+  private readonly _isolation?: StartThreadOptions["isolatedDynamicTools"];
+  private _isolationUsed = false;
+  private [queuedContext]: UserInput[] = [];
 
   /** Returns the ID of the thread. Populated after the first turn starts. */
   public get id(): string | null {
-    return this._id;
+    return this._session.threadId;
   }
 
   /* @internal */
-  constructor(cli: CodexCli, threadOptions: ThreadOptions, id: string | null = null) {
+  constructor(cli: CodexCli, threadOptions: StartThreadOptions, id: string | null = null) {
     this._cli = cli;
-    this._id = id;
+    this._session = new AppServerSession(id, cli);
     this._threadOptions = threadOptions;
+    const isolation = threadOptions.isolatedDynamicTools;
+    if (isolation !== undefined) {
+      const { baseInstructions, developerInstructions } = isolation ?? {};
+      for (const [name, value] of Object.entries({ baseInstructions, developerInstructions })) {
+        if (typeof value !== "string" || !value.trim()) {
+          throw new Error(`isolatedDynamicTools requires a nonblank ${name} string`);
+        }
+      }
+      // Capture both strings now, even if the caller later reuses the options object.
+      this._isolation = { baseInstructions, developerInstructions };
+    }
+  }
+
+  /**
+   * Prepend trusted user input to the next prompt on this instance.
+   * Queued text has the same authority as the question. Return untrusted data from a tool.
+   * The first run() or first read of a stream claims all queued text in order,
+   * unless already aborted. Later failure or cancellation does not restore it.
+   */
+  queueContext(text: string): void {
+    this[queuedContext].push({ type: "text", text });
+  }
+
+  /** Release a command left running between turns. The saved thread can still be resumed. */
+  async close(): Promise<void> {
+    await this._session.close();
   }
 
   /** Provides the input to the agent and streams events as they are produced during the turn. */
@@ -66,22 +102,41 @@ export class Thread {
     turnOptions: TurnOptions = {},
   ): AsyncGenerator<ThreadEvent> {
     // Another run can start a different thread while this one waits for a reply.
-    const resumeId = this._id;
-    const tools = new TurnTools(turnOptions.tools, this._registeredTools);
+    const resumeId = this.id;
+    if (this._isolation) {
+      // Claim the job before any await. The ID arrives too late to prevent concurrent starts.
+      if (resumeId !== null || this._isolationUsed) {
+        throw new Error("Start a new thread for each isolated job.");
+      }
+      this._isolationUsed = true;
+    }
+
+    // Claim before setup so later calls cannot take this turn's context, even if setup fails.
+    if (this[queuedContext].length > 0 && !turnOptions.signal?.aborted) {
+      const context = this[queuedContext];
+      this[queuedContext] = [];
+      input = context.concat(typeof input === "string" ? { type: "text", text: input } : input);
+    }
+
+    const known = resumeId ? this._cli.toolDefinitions.get(resumeId) : undefined;
+    const tools = new TurnTools(turnOptions.tools, known);
     const events = runAppServerTurn(
       this._cli,
+      this._session,
       resumeId,
       this._threadOptions,
       input,
       turnOptions,
       tools,
+      this._isolation,
     );
     for await (const event of events) {
       if (event.type === "thread.started") {
-        // A resume response does not include the saved schemas. Only a new
-        // thread can validate future calls against its complete catalog.
-        this._registeredTools = tools.registered;
-        this._id = event.thread_id;
+        if (!this._isolation && tools.registered === tools.definitions) {
+          const catalog = tools.definitions.length ? tools.definitions : emptyCatalog;
+          this._cli.toolDefinitions.set(event.thread_id, catalog);
+        }
+        this._session.select(event.thread_id);
       }
       yield event;
     }
@@ -91,17 +146,28 @@ export class Thread {
   async run(input: Input, turnOptions: TurnOptions = {}): Promise<Turn> {
     const generator = this.runStreamedInternal(input, turnOptions);
     const items: ThreadItem[] = [];
-    let finalResponse: string = "";
+    let finalAnswer: string | undefined;
+    let fallback: string | undefined;
+    let blank: AgentMessageItem | undefined;
     let usage: Usage | null = null;
     for await (const event of generator) {
       if (event.type === "turn.started") {
-        finalResponse = "";
+        finalAnswer = undefined;
+        fallback = undefined;
+        blank = undefined;
       } else if (event.type === "item.completed") {
         if (event.item.type === "agent_message") {
-          finalResponse = event.item.text;
+          const { phase, text } = event.item;
+          if (phase === "final_answer" || phase === undefined) {
+            // When all candidates are blank, use the same phase precedence.
+            if (!/[\S\uFEFF]/u.test(text)) {
+              if (phase === "final_answer" || !blank?.phase) blank = event.item;
+            } else if (phase === "final_answer") finalAnswer = text;
+            else fallback = text;
+          }
         }
         items.push(event.item);
-      } else if (event.type === "turn.completed") {
+      } else if (event.type === "turn.completed" && !(missingUsage in event.usage)) {
         if (usage === null) {
           usage = event.usage;
         } else {
@@ -113,6 +179,6 @@ export class Thread {
         }
       }
     }
-    return { items, finalResponse, usage };
+    return { items, finalResponse: finalAnswer ?? fallback ?? blank?.text ?? "", usage };
   }
 }

@@ -1,3 +1,4 @@
+export { TurnFailedError } from "./events";
 export type {
   ThreadEvent,
   ThreadStartedEvent,
@@ -36,10 +37,11 @@ export { Codex } from "./codex";
 export type { CodexOptions } from "./codexOptions";
 
 export type {
+  StartThreadOptions,
   ThreadOptions,
   ApprovalMode,
   SandboxMode,
   ModelReasoningEffort,
   WebSearchMode,
 } from "./threadOptions";
-export type { CyberAccessProgram, TurnOptions } from "./turnOptions";
+export type { CyberAccessProgram, TurnNotification, TurnOptions } from "./turnOptions";
